@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
+    <AssemblyName>NKExplorer</AssemblyName>
+    <RootNamespace>NKExplorer</RootNamespace>
+    <Product>NKExplorer</Product>
+    <Company>NyanKatSoft</Company>
+    <Description>빠르고 유니코드를 지원하는 Windows 파일 관리자</Description>
+  </PropertyGroup>
+</Project>

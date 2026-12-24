@@ -1,0 +1,9 @@
+# Local reverse-engineering toolchain and working data
+.tools/
+.ghidra/
+ghidra_work/
+
+# .NET build and release output
+**/bin/
+**/obj/
+artifacts/

@@ -1,0 +1,290 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace NKExplorer.Shell;
+
+/// <summary>A short-lived shell menu. All COM access happens on the UI's STA thread.</summary>
+internal sealed class ShellMenuSession : IDisposable
+{
+    private readonly IntPtr owner;
+    private readonly Point point;
+    private NativeShell.IContextMenu? contextMenu;
+    private IntPtr nativeMenu;
+
+    private ShellMenuSession(IntPtr owner, Point point)
+    {
+        this.owner = owner;
+        this.point = point;
+    }
+
+    internal static ShellMenuSession ForSelection(IntPtr owner, string[] paths, Point point)
+    {
+        if (paths.Length == 0)
+            throw new ArgumentException("선택한 항목이 없습니다.", nameof(paths));
+
+        // IShellFolder.GetUIObjectOf requires every child to have the same parent.
+        string? expectedParent = GetParent(paths[0]);
+        if (paths.Skip(1).Any(path => !string.Equals(GetParent(path), expectedParent, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("같은 폴더에 있는 항목만 함께 선택할 수 있습니다.", nameof(paths));
+
+        var session = new ShellMenuSession(owner, point);
+        var absolutePidls = new List<IntPtr>(paths.Length);
+        NativeShell.IShellFolder? parent = null;
+        IntPtr contextPointer = IntPtr.Zero;
+        try
+        {
+            foreach (string path in paths)
+            {
+                int hr = NativeShell.SHParseDisplayName(path, IntPtr.Zero, out IntPtr pidl, 0, out _);
+                Marshal.ThrowExceptionForHR(hr);
+                absolutePidls.Add(pidl);
+            }
+
+            Marshal.ThrowExceptionForHR(NativeShell.SHBindToParent(
+                absolutePidls[0], NativeShell.ShellFolderId, out parent, out _));
+
+            IntPtr[] childPidls = absolutePidls.Select(NativeShell.ILFindLastID).ToArray();
+            Marshal.ThrowExceptionForHR(parent.GetUIObjectOf(owner, (uint)childPidls.Length,
+                childPidls, NativeShell.ContextMenuId, IntPtr.Zero, out contextPointer));
+            session.Initialize(contextPointer);
+            return session;
+        }
+        catch
+        {
+            session.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (contextPointer != IntPtr.Zero) Marshal.Release(contextPointer);
+            if (parent is not null) Marshal.ReleaseComObject(parent);
+            foreach (IntPtr pidl in absolutePidls) Marshal.FreeCoTaskMem(pidl);
+        }
+    }
+
+    internal static ShellMenuSession ForBackground(IntPtr owner, string directoryPath, Point point)
+    {
+        var session = new ShellMenuSession(owner, point);
+        NativeShell.IShellFolder? folder = null;
+        IntPtr pidl = IntPtr.Zero;
+        IntPtr contextPointer = IntPtr.Zero;
+        try
+        {
+            Marshal.ThrowExceptionForHR(NativeShell.SHParseDisplayName(directoryPath,
+                IntPtr.Zero, out pidl, 0, out _));
+            Marshal.ThrowExceptionForHR(NativeShell.SHBindToObject(IntPtr.Zero, pidl,
+                IntPtr.Zero, NativeShell.ShellFolderId, out folder));
+            Marshal.ThrowExceptionForHR(folder.CreateViewObject(owner,
+                NativeShell.ContextMenuId, out contextPointer));
+            session.Initialize(contextPointer);
+            return session;
+        }
+        catch
+        {
+            session.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (contextPointer != IntPtr.Zero) Marshal.Release(contextPointer);
+            if (folder is not null) Marshal.ReleaseComObject(folder);
+            if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
+        }
+    }
+
+    private static string? GetParent(string path)
+    {
+        string normalized = Path.GetFullPath(path);
+        return Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(normalized));
+    }
+
+    private void Initialize(IntPtr contextPointer)
+    {
+        if (contextPointer == IntPtr.Zero) throw new InvalidOperationException("Windows 메뉴를 만들 수 없습니다.");
+        contextMenu = (NativeShell.IContextMenu)Marshal.GetObjectForIUnknown(contextPointer);
+        nativeMenu = NativeShell.CreatePopupMenu();
+        if (nativeMenu == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        uint flags = (Control.ModifierKeys & Keys.Shift) != 0 ? NativeShell.ExtendedVerbs : 0;
+        Marshal.ThrowExceptionForHR(contextMenu.QueryContextMenu(nativeMenu, 0,
+            NativeShell.FirstCommand, NativeShell.LastCommand, flags));
+    }
+
+    internal IReadOnlyList<ShellMenuEntry> ReadEntries()
+    {
+        return ReadMenu(nativeMenu, string.Empty, 0);
+    }
+
+    private IReadOnlyList<ShellMenuEntry> ReadMenu(IntPtr menu, string parentKey, int depth)
+    {
+        // Third-party shell extensions can supply arbitrary menus. Bound recursion
+        // avoids an extension-created cycle or pathological depth.
+        if (depth > 12) return Array.Empty<ShellMenuEntry>();
+        var result = new List<ShellMenuEntry>();
+        int count = NativeShell.GetMenuItemCount(menu);
+        for (uint index = 0; index < count; index++)
+        {
+            var info = new NativeShell.MenuItemInfo
+            {
+                Size = (uint)Marshal.SizeOf<NativeShell.MenuItemInfo>(),
+                Mask = NativeShell.MenuItemType | NativeShell.MenuItemState | NativeShell.MenuItemId |
+                       NativeShell.MenuItemSubmenu | NativeShell.MenuItemString
+            };
+            if (!NativeShell.GetMenuItemInfo(menu, index, true, ref info)) continue;
+            if ((info.Type & NativeShell.Separator) != 0)
+            {
+                result.Add(ShellMenuEntry.Separator);
+                continue;
+            }
+
+            string label = ReadLabel(menu, index, info.TextLength);
+            if (string.IsNullOrWhiteSpace(label)) continue; // owner-drawn items may have no text
+            string plainLabel = MenuTranslations.RemoveMnemonics(label);
+            uint? command = info.Id >= NativeShell.FirstCommand && info.Id <= NativeShell.LastCommand
+                ? info.Id - NativeShell.FirstCommand : null;
+            string? verb = command is uint commandId ? GetVerb(commandId) : null;
+            string key = !string.IsNullOrEmpty(verb)
+                ? "verb:" + verb.ToLowerInvariant()
+                : "label:" + parentKey + "/" + plainLabel.ToLowerInvariant();
+
+            IReadOnlyList<ShellMenuEntry> children = Array.Empty<ShellMenuEntry>();
+            if (info.Submenu != IntPtr.Zero)
+            {
+                // Many extensions populate submenus only when the host announces
+                // WM_INITMENUPOPUP. The original native HMENU remains alive.
+                if (contextMenu is NativeShell.IContextMenu2 extended)
+                    _ = extended.HandleMenuMsg(NativeShell.InitMenuPopup, info.Submenu, (IntPtr)(int)index);
+                children = ReadMenu(info.Submenu, key, depth + 1);
+            }
+
+            result.Add(new ShellMenuEntry(key, MenuTranslations.Translate(plainLabel, verb),
+                command, (info.State & NativeShell.Disabled) == 0,
+                (info.State & NativeShell.Checked) != 0, children));
+        }
+        return result;
+    }
+
+    private static string ReadLabel(IntPtr menu, uint index, uint length)
+    {
+        // A bounded buffer keeps a broken extension from requesting unbounded memory.
+        int capacity = (int)Math.Min(length + 1, 32768);
+        if (capacity <= 1) return string.Empty;
+        IntPtr buffer = Marshal.AllocHGlobal(capacity * sizeof(char));
+        try
+        {
+            var info = new NativeShell.MenuItemInfo
+            {
+                Size = (uint)Marshal.SizeOf<NativeShell.MenuItemInfo>(),
+                Mask = NativeShell.MenuItemString,
+                Text = buffer,
+                TextLength = (uint)capacity
+            };
+            return NativeShell.GetMenuItemInfo(menu, index, true, ref info)
+                ? Marshal.PtrToStringUni(buffer) ?? string.Empty : string.Empty;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private string? GetVerb(uint command)
+    {
+        const int maxCharacters = 1024;
+        IntPtr buffer = Marshal.AllocHGlobal(maxCharacters * sizeof(char));
+        try
+        {
+            Marshal.WriteInt16(buffer, 0);
+            int result = contextMenu!.GetCommandString((UIntPtr)command, NativeShell.UnicodeVerb,
+                IntPtr.Zero, buffer, maxCharacters);
+            return result >= 0 ? Marshal.PtrToStringUni(buffer) : null;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    internal void Invoke(uint command)
+    {
+        if (contextMenu is null) return;
+        var info = new NativeShell.InvokeCommandInfo
+        {
+            Size = (uint)Marshal.SizeOf<NativeShell.InvokeCommandInfo>(),
+            Mask = NativeShell.InvokeUnicode | NativeShell.InvokePoint,
+            Window = owner,
+            Verb = (IntPtr)command,
+            VerbUnicode = (IntPtr)command,
+            Show = 1,
+            InvocationPoint = new NativeShell.Point { X = point.X, Y = point.Y }
+        };
+        Marshal.ThrowExceptionForHR(contextMenu.InvokeCommand(ref info));
+    }
+
+    internal void ShowOriginal(Point location)
+    {
+        if (contextMenu is null || nativeMenu == IntPtr.Zero) return;
+        // Some shell extensions draw their own menu items or generate them only
+        // as native messages arrive. Keep an escape hatch that lets them do so.
+        using var window = new ShellMenuMessageWindow(contextMenu);
+        const uint returnCommand = 0x0100;
+        const uint allowRightButton = 0x0002;
+        uint selected = NativeShell.TrackPopupMenuEx(nativeMenu, returnCommand | allowRightButton,
+            location.X, location.Y, window.Handle, IntPtr.Zero);
+        if (selected >= NativeShell.FirstCommand && selected <= NativeShell.LastCommand)
+            Invoke(selected - NativeShell.FirstCommand);
+    }
+
+    public void Dispose()
+    {
+        if (nativeMenu != IntPtr.Zero)
+        {
+            NativeShell.DestroyMenu(nativeMenu);
+            nativeMenu = IntPtr.Zero;
+        }
+        if (contextMenu is not null)
+        {
+            Marshal.ReleaseComObject(contextMenu);
+            contextMenu = null;
+        }
+    }
+}
+
+internal sealed class ShellMenuMessageWindow : NativeWindow, IDisposable
+{
+    private readonly NativeShell.IContextMenu2? menu2;
+    private readonly NativeShell.IContextMenu3? menu3;
+
+    internal ShellMenuMessageWindow(NativeShell.IContextMenu menu)
+    {
+        menu2 = menu as NativeShell.IContextMenu2;
+        menu3 = menu as NativeShell.IContextMenu3;
+        // TrackPopupMenu's message window belongs to this shell STA, not the
+        // main application's UI thread. It never appears as a visible window.
+        CreateHandle(new CreateParams());
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg is NativeShell.InitMenuPopup or NativeShell.DrawItem or
+            NativeShell.MeasureItem or NativeShell.MenuCharacter)
+        {
+            if (menu3 is not null && menu3.HandleMenuMsg2((uint)message.Msg,
+                message.WParam, message.LParam, out IntPtr result) == 0)
+            {
+                message.Result = result;
+                return;
+            }
+            if (message.Msg != NativeShell.MenuCharacter && menu2 is not null &&
+                menu2.HandleMenuMsg((uint)message.Msg, message.WParam, message.LParam) == 0)
+            {
+                message.Result = IntPtr.Zero;
+                return;
+            }
+        }
+        base.WndProc(ref message);
+    }
+
+    public void Dispose() => DestroyHandle();
+}
+
+internal sealed record ShellMenuEntry(
+    string Key, string Text, uint? Command, bool Enabled, bool Checked,
+    IReadOnlyList<ShellMenuEntry> Children, bool IsSeparator = false)
+{
+    internal static readonly ShellMenuEntry Separator = new("", "", null, false, false,
+        Array.Empty<ShellMenuEntry>(), true);
+}
