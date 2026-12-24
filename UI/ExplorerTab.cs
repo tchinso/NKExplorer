@@ -89,6 +89,17 @@ internal sealed class ExplorerTab : IDisposable
         catch (ArgumentException) { return path; }
     }
 
+    /// <summary>A comparable path form that keeps a drive or share root's separator.</summary>
+    internal static string NormalizePath(string path) => Path.TrimEndingDirectorySeparator(path);
+
+    /// <summary>The parent folder of a path, or null at a drive or share root.</summary>
+    internal static string? ParentPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        // A trailing separator otherwise lets the parent resolve to the folder itself.
+        return Directory.GetParent(NormalizePath(path))?.FullName;
+    }
+
     public void SetPendingPath(string path) => PendingPath = path;
 
     public async Task LoadPendingAsync()
@@ -149,7 +160,9 @@ internal sealed class ExplorerTab : IDisposable
         try
         {
             string expanded = Environment.ExpandEnvironmentVariables(input.Trim().Trim('"'));
-            path = Path.GetFullPath(expanded, CurrentPath ?? Environment.CurrentDirectory);
+            // One spelling per folder keeps history, favorites and the location
+            // comparison from splitting on a trailing separator.
+            path = NormalizePath(Path.GetFullPath(expanded, CurrentPath ?? Environment.CurrentDirectory));
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {

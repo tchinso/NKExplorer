@@ -20,13 +20,11 @@ internal sealed class PreviewImageCache : IDisposable
     private const int MaximumImages = 512;
     private const int MaximumPending = 64;
     private const int MaximumMetadata = 4096;
-    private const int MaximumRetired = 512;
 
     private readonly ThumbnailProvider thumbnails = new();
     private readonly MediaMetadataReader metadataReader = new();
     private readonly Dictionary<string, Bitmap> images = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> imageOrder = new();
-    private readonly List<Bitmap> retired = [];
     private readonly Dictionary<string, (string Resolution, string Duration)> metadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> metadataOrder = new();
     private readonly HashSet<string> failedImages = new(StringComparer.OrdinalIgnoreCase);
@@ -109,23 +107,11 @@ internal sealed class PreviewImageCache : IDisposable
         failedOrder.Clear();
         metadata.Clear();
         metadataOrder.Clear();
-        foreach (Bitmap bitmap in images.Values) Retire(bitmap);
+        // Published Avalonia bitmaps are owned by their live references (the
+        // displayed Image.Source and the row's weak reference). Dropping them from
+        // the cache must not dispose pixels a control may still be drawing.
         images.Clear();
         imageOrder.Clear();
-        DisposeRetired();
-    }
-
-    private void Retire(Bitmap bitmap)
-    {
-        retired.Add(bitmap);
-        if (retired.Count <= MaximumRetired) return;
-        DisposeRetired();
-    }
-
-    private void DisposeRetired()
-    {
-        foreach (Bitmap bitmap in retired) bitmap.Dispose();
-        retired.Clear();
     }
 
     private async Task LoadImageAsync(EntryPreview preview, FileEntry entry, string key, int requestGeneration, CancellationToken token)
@@ -239,9 +225,8 @@ internal sealed class PreviewImageCache : IDisposable
 
     private void EvictImage(string key)
     {
-        if (!images.Remove(key, out Bitmap? bitmap)) return;
-        // A row may still be drawing this bitmap, so disposal waits for a later reset.
-        Retire(bitmap);
+        // Release cache ownership only; a realized row may still be drawing it.
+        images.Remove(key);
     }
 
     private string ImageKey(FileEntry entry) =>
@@ -270,8 +255,14 @@ internal sealed class PreviewImageCache : IDisposable
         StopDeferredTimer();
         cancellation.Cancel();
         cancellation.Dispose();
-        foreach (Bitmap bitmap in images.Values) bitmap.Dispose();
         images.Clear();
-        DisposeRetired();
+        imageOrder.Clear();
+        metadata.Clear();
+        metadataOrder.Clear();
+        failedImages.Clear();
+        failedOrder.Clear();
+        pendingImages.Clear();
+        pendingMetadata.Clear();
+        deferred.Clear();
     }
 }

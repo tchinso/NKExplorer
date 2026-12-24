@@ -20,33 +20,33 @@ namespace NKExplorer.UI;
 internal static class ShellContextMenu
 {
     public static void Show(Window owner, string[] paths, PixelPoint screenLocation,
-        ISet<string> favoriteCommandIds, Action saveFavorites)
+        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken)
     {
         if (paths.Length == 0) return;
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         string[] selection = (string[])paths.Clone();
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForSelection(ownerHandle, selection, location));
+            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken);
     }
 
     public static void ShowBackground(Window owner, string directoryPath, PixelPoint screenLocation,
-        ISet<string> favoriteCommandIds, Action saveFavorites)
+        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken)
     {
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location));
+            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location), cancellationToken);
     }
 
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
 
     private static void ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
-        Action saveFavorites, Func<ShellMenuSession> createSession)
+        Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken)
     {
         try
         {
-            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites);
+            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken);
             presenter.Show(location);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
@@ -61,6 +61,7 @@ internal static class ShellContextMenu
         private readonly Window owner;
         private readonly ISet<string> favorites;
         private readonly Action saveFavorites;
+        private readonly CancellationToken cancellationToken;
         private readonly SynchronizationContext synchronizationContext;
         private readonly ShellMenuWorker worker;
         private readonly ContextMenu root = new()
@@ -74,11 +75,12 @@ internal static class ShellContextMenu
         private bool commandRequested;
 
         internal MenuPresenter(Window owner, Func<ShellMenuSession> createSession,
-            ISet<string> favorites, Action saveFavorites)
+            ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken)
         {
             this.owner = owner;
             this.favorites = favorites;
             this.saveFavorites = saveFavorites;
+            this.cancellationToken = cancellationToken;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
             worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
             root.Closed += (_, _) =>
@@ -123,7 +125,7 @@ internal static class ShellContextMenu
             original.Click += (_, _) =>
             {
                 DrawingPoint position = CursorScreenPosition();
-                Invoke(session => session.ShowOriginal(position));
+                Invoke(session => session.ShowOriginal(position, cancellationToken));
             };
             more.Items.Add(original);
             root.Items.Add(more);
@@ -242,7 +244,7 @@ internal static class ShellContextMenu
     }
 
     /// <summary>A menu item whose right click opens the favorites action instead of running the command.</summary>
-    private sealed class FavoriteMenuItem : MenuItem
+    internal sealed class FavoriteMenuItem : MenuItem
     {
         private readonly Action rightClick;
 
@@ -251,6 +253,11 @@ internal static class ShellContextMenu
             this.rightClick = rightClick;
             Header = header;
         }
+
+        // A derived control is styled by its own type unless it opts into the base
+        // key. Without this the Fluent theme supplies no template and the item
+        // renders as an empty line.
+        protected override Type StyleKeyOverride => typeof(MenuItem);
 
         protected override void OnPointerPressed(PointerPressedEventArgs e)
         {

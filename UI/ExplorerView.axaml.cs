@@ -39,7 +39,10 @@ public sealed partial class ExplorerView : UserControl
         List.AddHandler(PointerPressedEvent, OnPointerPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         List.AddHandler(PointerMovedEvent, OnPointerMoved, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         List.AddHandler(PointerReleasedEvent, OnPointerReleased, Avalonia.Interactivity.RoutingStrategies.Tunnel);
-        List.AddHandler(DoubleTappedEvent, OnDoubleTapped, Avalonia.Interactivity.RoutingStrategies.Bubble);
+        // Rows and tiles handle the pointer themselves, so the gesture must be
+        // observed even when a container reports the event as handled.
+        List.AddHandler(DoubleTappedEvent, OnDoubleTapped,
+            Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
         List.KeyDown += OnListKeyDown;
         List.AddHandler(DragDrop.DragOverEvent, OnDragOver);
         List.AddHandler(DragDrop.DropEvent, OnDrop);
@@ -88,25 +91,27 @@ public sealed partial class ExplorerView : UserControl
 
     internal void SetEntries(IReadOnlyList<EntryPreview> value)
     {
-        entries.Clear();
-        entries.AddRange(value);
-        anchor = null;
-        pressedPreview = null;
-        if (!tileView)
+        syncingSelection = true;
+        try
         {
-            syncingSelection = true;
-            try
+            entries.Clear();
+            entries.AddRange(value);
+            anchor = null;
+            pressedPreview = null;
+            // Previews of the previous folder must not keep selection flags or
+            // stay aliased by the rows that are about to be replaced.
+            ClearTileSelection();
+            if (!tileView)
             {
                 List.ItemsSource = value;
                 List.SelectedItems?.Clear();
             }
-            finally { syncingSelection = false; }
-            ClearTileSelection();
         }
-        else
-        {
-            RebuildTileRows();
-        }
+        finally { syncingSelection = false; }
+
+        // Another folder often has the same column and row counts, so a cached
+        // tile layout would otherwise keep showing the previous folder's entries.
+        if (tileView) RebuildTileRows(force: true);
         SelectionChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -274,7 +279,14 @@ public sealed partial class ExplorerView : UserControl
     {
         if (!tileView) return;
         double width = List.Bounds.Width;
-        if (width <= 0) return;
+        if (width <= 0)
+        {
+            // Without a measured width the row layout is unknown. Drop the cached
+            // rows so the next layout pass rebuilds them from the current entries.
+            lastRowCount = -1;
+            if (List.ItemsSource is not null) List.ItemsSource = null;
+            return;
+        }
         int perRow = Math.Max(1, (int)((width - 12) / TileCellWidth));
         int rowCount = entries.Count == 0 ? 0 : (entries.Count + perRow - 1) / perRow;
         if (!force && perRow == lastRowCount && List.ItemsSource is IReadOnlyList<IReadOnlyList<EntryPreview>> existing
@@ -370,7 +382,15 @@ public sealed partial class ExplorerView : UserControl
 
     private void OnDoubleTapped(object? sender, Avalonia.Input.TappedEventArgs e)
     {
-        if (PreviewAt(e.Source as Visual) is null) return;
+        EntryPreview? target = PreviewAt(e.Source as Visual);
+        // A row that already disappeared must never open the previous folder.
+        if (target is null || !entries.Contains(target)) return;
+        if (!IsSelected(target))
+        {
+            SelectSingle(target);
+            SelectionChanged?.Invoke(this, EventArgs.Empty);
+        }
+        e.Handled = true;
         ActivateRequested?.Invoke(this, EventArgs.Empty);
     }
 
@@ -410,6 +430,9 @@ public sealed partial class ExplorerView : UserControl
     private bool HandleTileKey(KeyEventArgs e)
     {
         if (entries.Count == 0) return false;
+        // Alt+Left/Right/Up are window navigation shortcuts, not tile movement.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt) && e.Key is Key.Left or Key.Right or Key.Up or Key.Down)
+            return false;
         int perRow = Math.Max(1, lastRowCount);
         int current = SelectedPreviews.Count > 0 ? entries.IndexOf(SelectedPreviews[0]) : -1;
         int next = e.Key switch

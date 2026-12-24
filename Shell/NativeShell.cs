@@ -24,6 +24,8 @@ internal static class NativeShell
     internal const int MenuCharacter = 0x0120;
     internal const uint InvokeUnicode = 0x00004000;
     internal const uint InvokePoint = 0x20000000;
+    internal const int WmNull = 0x0000;
+    internal const int WmCancelMode = 0x001F;
 
     internal static readonly Guid ShellFolderId = new("000214E6-0000-0000-C000-000000000046");
     internal static readonly Guid ContextMenuId = new("000214E4-0000-0000-C000-000000000046");
@@ -59,6 +61,18 @@ internal static class NativeShell
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     internal static extern uint TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr hwnd, IntPtr parameters);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool SetForegroundWindow(IntPtr window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool PostMessage(IntPtr window, uint message, IntPtr parameter, IntPtr value);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool EndMenu();
 
     [DllImport("user32.dll", EntryPoint = "GetMenuItemInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

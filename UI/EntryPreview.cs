@@ -14,7 +14,9 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     private readonly PreviewImageCache cache;
     private readonly Geometry geometry;
     private readonly IBrush brush;
-    private IImage? image;
+    // The cache owns the decoded bitmap; a row keeps only a weak reference so a
+    // recycled row cannot keep every visited image alive past the cache limit.
+    private WeakReference<IImage>? image;
     private bool isSelected;
     private string resolution = string.Empty;
     private string duration = string.Empty;
@@ -45,12 +47,20 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     {
         get
         {
+            if (TryGetIcon(out IImage? live)) return live;
+            if (Volatile.Read(ref iconRequested) != 0)
+            {
+                // The cached bitmap may have been evicted and collected after this
+                // row requested it. Drop the stale reference and request it again.
+                image = null;
+                Volatile.Write(ref iconRequested, 0);
+            }
             if (Volatile.Read(ref iconRequested) == 0) RequestIcon();
-            return image;
+            return TryGetIcon(out live) ? live : null;
         }
     }
 
-    public bool HasIcon => image is not null;
+    public bool HasIcon => TryGetIcon(out _);
 
     public string Resolution
     {
@@ -95,8 +105,8 @@ internal sealed class EntryPreview : INotifyPropertyChanged
 
     internal void ApplyIcon(IImage? value)
     {
-        if (ReferenceEquals(image, value)) return;
-        image = value;
+        if (ReferenceEquals(IconOrNull(), value)) return;
+        image = value is null ? null : new WeakReference<IImage>(value);
         Raise(nameof(Icon));
         Raise(nameof(HasIcon));
     }
@@ -118,6 +128,15 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         Volatile.Write(ref iconRequested, 0);
         Raise(nameof(Icon));
         Raise(nameof(HasIcon));
+    }
+
+    private IImage? IconOrNull() => TryGetIcon(out IImage? value) ? value : null;
+
+    private bool TryGetIcon(out IImage? value)
+    {
+        if (image is not null && image.TryGetTarget(out value)) return true;
+        value = null;
+        return false;
     }
 
     private void RequestIcon()

@@ -7,8 +7,9 @@ namespace NKExplorer.Configuration;
 /// <summary>Reads and atomically writes the current user's UTF-8 settings file.</summary>
 /// <remarks>
 /// Without an explicit directory the store prefers the roaming profile, then the local profile,
-/// then a dot folder in the user profile. A denied location never loses the change while another
-/// candidate is writable; only when every candidate fails is the failure reported to the caller.
+/// then a dot folder in the user profile, then a per-user dot folder beside the executable.
+/// A denied location never loses the change while another candidate is writable; only when every
+/// candidate fails is the failure reported to the caller.
 /// </remarks>
 public sealed class SettingsStore
 {
@@ -138,6 +139,11 @@ public sealed class SettingsStore
             catch (UnauthorizedAccessException)
             {
             }
+            catch (SecurityException)
+            {
+                // The temporary file is already being abandoned; cleanup must
+                // never mask a successful replacement or the original error.
+            }
         }
     }
 
@@ -175,26 +181,62 @@ public sealed class SettingsStore
         return [.. unique];
     }
 
-    private static IReadOnlyList<string> GetDefaultDirectories()
-    {
-        var roots = new (Environment.SpecialFolder Folder, bool AppendProductName)[]
-        {
-            (Environment.SpecialFolder.ApplicationData, true),
-            (Environment.SpecialFolder.LocalApplicationData, true),
-            (Environment.SpecialFolder.UserProfile, false)
-        };
+    private static IReadOnlyList<string> GetDefaultDirectories() =>
+        BuildDefaultDirectories(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            AppContext.BaseDirectory,
+            CurrentUserSid());
 
-        var directories = new List<string>(roots.Length);
-        foreach ((Environment.SpecialFolder folder, bool appendProductName) in roots)
-        {
-            string root = Environment.GetFolderPath(folder);
-            if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root)) continue;
-            string directory = appendProductName
-                ? Path.Combine(root, "NyanKatSoft", "NKExplorer")
-                : Path.Combine(root, ".NKExplorer");
-            directories.Add(directory);
-        }
+    /// <summary>
+    /// Builds the ordered default candidates. Roots and the user SID are supplied so
+    /// the same construction can be verified without touching the real profile.
+    /// </summary>
+    internal static IReadOnlyList<string> BuildDefaultDirectories(string roamingRoot, string localRoot,
+        string profileRoot, string baseDirectory, string? userSid)
+    {
+        var directories = new List<string>(4);
+        Add(directories, roamingRoot, Path.Combine("NyanKatSoft", "NKExplorer"));
+        Add(directories, localRoot, Path.Combine("NyanKatSoft", "NKExplorer"));
+        Add(directories, profileRoot, ".NKExplorer");
+        // A shared or otherwise unwritable profile still leaves the executable's own
+        // folder; the SID keeps the users of one installation apart.
+        if (IsUsableSegment(userSid) && IsLocalAbsoluteDirectory(baseDirectory))
+            directories.Add(Path.Combine(baseDirectory, ".NKExplorer", userSid!));
         return directories;
+
+        static void Add(List<string> target, string root, string relative)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root)) return;
+            target.Add(Path.Combine(root, relative));
+        }
+    }
+
+    /// <summary>A single folder name that cannot escape the directory it is joined to.</summary>
+    private static bool IsUsableSegment(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        value is not "." and not ".." &&
+        value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+    /// <summary>Accepts a local, fully qualified executable folder; share roots are skipped.</summary>
+    private static bool IsLocalAbsoluteDirectory(string path) =>
+        !string.IsNullOrWhiteSpace(path) && path.Length >= 2 && path[1] == ':' &&
+        Path.IsPathFullyQualified(path);
+
+    /// <summary>The current Windows user's SID, or null when it cannot be read.</summary>
+    private static string? CurrentUserSid()
+    {
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return identity.User?.Value;
+        }
+        catch (Exception error) when (error is SecurityException or UnauthorizedAccessException
+            or InvalidOperationException or PlatformNotSupportedException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private static UserSettings Normalize(UserSettings? settings)

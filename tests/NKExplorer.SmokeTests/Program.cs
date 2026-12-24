@@ -7,10 +7,12 @@ using System.Text;
 using System.Windows.Forms;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using NKExplorer.Configuration;
 using NKExplorer.UI;
 using NKExplorer.Core;
 using NKExplorer.Media;
+using NKExplorer.Shell;
 
 namespace NKExplorer.SmokeTests;
 
@@ -351,6 +353,104 @@ internal static class Program
         denied.Save(editable);
         Check(string.Equals(denied.DirectoryPath, blockedAllB, StringComparison.OrdinalIgnoreCase),
             "Retrying after the obstacle was removed did not save to that candidate.");
+
+        // The fourth candidate lives beside the executable and is split per user.
+        string fallbackRoot = Path.Combine(root, "defaults");
+        string roamingRoot = Path.Combine(fallbackRoot, "roaming");
+        string localRoot = Path.Combine(fallbackRoot, "local");
+        string profileRoot = Path.Combine(fallbackRoot, "profile");
+        string programs = Path.Combine(fallbackRoot, "exe", "Programs", "NKExplorer");
+        const string userSid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        string blockedRoamingCandidate = Path.Combine(roamingRoot, "NyanKatSoft", "NKExplorer");
+        string blockedLocalCandidate = Path.Combine(localRoot, "NyanKatSoft", "NKExplorer");
+        string blockedProfileCandidate = Path.Combine(profileRoot, ".NKExplorer");
+        string executableCandidate = Path.Combine(programs, ".NKExplorer", userSid);
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedRoamingCandidate)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedLocalCandidate)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedProfileCandidate)!);
+        Directory.CreateDirectory(programs);
+        File.WriteAllText(blockedRoamingCandidate, "not a directory");
+        File.WriteAllText(blockedLocalCandidate, "not a directory");
+        File.WriteAllText(blockedProfileCandidate, "not a directory");
+
+        IReadOnlyList<string> built = SettingsStore.BuildDefaultDirectories(
+            roamingRoot, localRoot, profileRoot, programs, userSid);
+        Check(built.SequenceEqual(new[]
+            { blockedRoamingCandidate, blockedLocalCandidate, blockedProfileCandidate, executableCandidate }),
+            "The default settings candidates did not keep the documented order.");
+        Check(SettingsStore.BuildDefaultDirectories("", "", "", @"\\server\share\programs", userSid).Count == 0,
+            "Missing profile roots or a share-relative executable folder produced a candidate.");
+        Check(SettingsStore.BuildDefaultDirectories(roamingRoot, localRoot, profileRoot, programs, null).Count == 3,
+            "A missing user SID did not skip the executable-relative candidate.");
+        Check(SettingsStore.BuildDefaultDirectories(roamingRoot, localRoot, profileRoot, programs, "..\\escape").Count == 3,
+            "An unusable user segment produced a candidate.");
+
+        var executableSettings = new UserSettings
+        {
+            FavoriteFolders = [@"C:\한글\日本語\🐱", @"D:\書類"],
+            ContextMenuFavoriteIds = new HashSet<string>(["verb:properties", "label:열기-🐱"], StringComparer.OrdinalIgnoreCase)
+        };
+        SettingsStore executableStore = SettingsStore.CreateForDirectories(built);
+        executableStore.Save(executableSettings);
+        Check(string.Equals(executableStore.DirectoryPath, executableCandidate, StringComparison.OrdinalIgnoreCase),
+            "The executable-relative candidate was not used when every profile location was blocked.");
+
+        SettingsStore reloadedExecutable = SettingsStore.CreateForDirectories(built);
+        UserSettings reloadedSettings = reloadedExecutable.Load();
+        Check(string.Equals(reloadedExecutable.DirectoryPath, executableCandidate, StringComparison.OrdinalIgnoreCase),
+            "Loading did not keep the executable-relative candidate.");
+        Check(reloadedSettings.FavoriteFolders.SequenceEqual(executableSettings.FavoriteFolders),
+            "Unicode favorite folders did not survive the executable-relative location.");
+        Check(reloadedSettings.ContextMenuFavoriteIds.SetEquals(executableSettings.ContextMenuFavoriteIds),
+            "Shell command favorites did not survive the executable-relative location.");
+        Check(!Directory.EnumerateFiles(executableCandidate, ".settings-*.tmp").Any(),
+            "A temporary settings file was left in the executable-relative location.");
+
+        // Replacing and removing entries must persist, and command ids ignore case.
+        reloadedSettings.FavoriteFolders = [@"C:\즐겨찾기\새"];
+        reloadedSettings.ContextMenuFavoriteIds.Remove("VERB:PROPERTIES");
+        reloadedExecutable.Save(reloadedSettings);
+        UserSettings editedSettings = SettingsStore.CreateForDirectories(built).Load();
+        Check(editedSettings.FavoriteFolders.SequenceEqual(new[] { @"C:\즐겨찾기\새" }),
+            "A replaced favorite folder was not saved.");
+        Check(!editedSettings.ContextMenuFavoriteIds.Contains("verb:properties") &&
+            editedSettings.ContextMenuFavoriteIds.Contains("label:열기-🐱"),
+            "Removing a shell command favorite was not saved case-insensitively.");
+
+        // A fresh store in the same process still prefers an earlier writable location.
+        File.Delete(blockedLocalCandidate);
+        SettingsStore preferredStore = SettingsStore.CreateForDirectories(built);
+        preferredStore.Save(executableSettings);
+        Check(string.Equals(preferredStore.DirectoryPath, blockedLocalCandidate, StringComparison.OrdinalIgnoreCase),
+            "An earlier writable candidate was not preferred over the executable folder.");
+
+        // Four blocked candidates report the failure and recover on retry.
+        string fourA = Path.Combine(root, "four", "a");
+        string fourB = Path.Combine(root, "four", "b");
+        string fourC = Path.Combine(root, "four", "c");
+        string fourD = Path.Combine(root, "four", "d");
+        Directory.CreateDirectory(Path.GetDirectoryName(fourD)!);
+        File.WriteAllText(fourA, "not a directory");
+        File.WriteAllText(fourB, "not a directory");
+        File.WriteAllText(fourC, "not a directory");
+        File.WriteAllText(fourD, "not a directory");
+        SettingsStore deniedFour = SettingsStore.CreateForDirectories([fourA, fourB, fourC, fourD]);
+        var fourSettings = new UserSettings { FavoriteFolders = [@"C:\네번째"] };
+        bool fourReported = false;
+        try
+        {
+            deniedFour.Save(fourSettings);
+        }
+        catch (IOException)
+        {
+            fourReported = true;
+        }
+        Check(fourReported, "Four blocked candidates did not report a save failure.");
+        Check(fourSettings.FavoriteFolders.Count == 1, "The in-memory settings were lost after four failures.");
+        File.Delete(fourD);
+        deniedFour.Save(fourSettings);
+        Check(string.Equals(deniedFour.DirectoryPath, fourD, StringComparison.OrdinalIgnoreCase),
+            "Retrying after the last candidate was freed did not save to it.");
 
         // An explicit single directory never falls back, and an empty candidate list
         // still supports a read-only session.
@@ -707,6 +807,22 @@ internal static class Program
     {
         string directory = CreateCaseDirectory(sandbox, "avalonia-list");
         string emptyDirectory = CreateCaseDirectory(sandbox, "avalonia-list-empty");
+        // The reported shape: a parent and its only child folder both occupy a
+        // single tile row, so a cached layout must not survive the navigation.
+        string parentDirectory = CreateCaseDirectory(sandbox, "avalonia-nav");
+        string unicodeChild = Path.Combine(parentDirectory, "한국어-日本語");
+        Directory.CreateDirectory(Path.Combine(unicodeChild, "문서-日本語"));
+        await File.WriteAllTextAsync(Path.Combine(unicodeChild, "한글-日本語-😀.txt"), "내용");
+        string[] parentNames = ["한국어-日本語"];
+        string[] unicodeChildNames = ["문서-日本語", "한글-日本語-😀.txt"];
+
+        Check(ExplorerTab.ParentPath(string.Empty) is null, "An empty path reported a parent folder.");
+        string driveRoot = Path.GetPathRoot(directory)!;
+        Check(ExplorerTab.ParentPath(driveRoot) is null, $"The drive root {driveRoot} reported a parent folder.");
+        Check(ExplorerTab.NormalizePath(driveRoot) == driveRoot, "A drive root lost its separator.");
+        Check(string.Equals(ExplorerTab.ParentPath(parentDirectory + Path.DirectorySeparatorChar),
+            Path.GetDirectoryName(parentDirectory), StringComparison.OrdinalIgnoreCase),
+            "A trailing separator did not resolve to the real parent folder.");
         const string imageName = "한글-日本語-🐱.png";
         string[] names = ["한국어.txt", "日本語.txt", "🐱.txt", "보관-archive.zip", "README", imageName];
         foreach (string name in names.Where(name => name != imageName))
@@ -724,6 +840,9 @@ internal static class Program
                 _ = Dispatcher.UIThread.InvokeAsync(async () =>
                 {
                     Window? window = null;
+                    Window? menuHost = null;
+                    MainWindow? favoriteWindow = null;
+                    MainWindow? reopenedWindow = null;
                     ExplorerTab? disposableTab = null;
                     try
                     {
@@ -761,6 +880,56 @@ internal static class Program
                         bool resolution = await WaitForAsync(() => image.Resolution == "128 × 64", TimeSpan.FromSeconds(20));
                         Check(resolution, $"The Unicode image resolution was not read (was '{image.Resolution}').");
 
+                        // A published shell icon must outlive a navigation that drops
+                        // the cache entry, because a realized row may still draw it.
+                        Avalonia.Media.IImage publishedIcon = image.Icon!;
+                        Avalonia.Size publishedSize = publishedIcon.Size;
+                        Check(publishedSize.Width > 0 && publishedSize.Height > 0,
+                            "The published Unicode icon had no size.");
+                        await tab.NavigateAsync(emptyDirectory);
+                        Dispatcher.UIThread.RunJobs();
+                        Check(tab.ItemCount == 0 || tab.CurrentPath == emptyDirectory,
+                            "Navigating to the empty folder did not complete before the icon check.");
+                        Check(publishedIcon.Size == publishedSize,
+                            "Navigating away disposed an icon a row may still be drawing.");
+                        Check(tab.Preview.AllEntries.Count == 0,
+                            "The empty folder still shows entries after navigation.");
+                        await tab.NavigateAsync(directory);
+                        Dispatcher.UIThread.RunJobs();
+                        bool returned = await WaitForAsync(() =>
+                            string.Equals(tab.CurrentPath, directory, StringComparison.OrdinalIgnoreCase) &&
+                            tab.Preview.AllEntries.Count == names.Length &&
+                            tab.Preview.AllEntries.All(entry => entry.Icon is not null), TimeSpan.FromSeconds(20));
+                        Check(returned, "Returning to the folder did not reload its entries and icons.");
+                        Check(publishedIcon.Size == publishedSize,
+                            "The retained icon changed size after reloading the folder.");
+                        image = tab.Preview.AllEntries.Single(entry => entry.Name == imageName);
+
+                        // Disposing a cache must not destroy a bitmap that is still referenced.
+                        var temporaryCache = new PreviewImageCache(1);
+                        Avalonia.Media.IImage? detachedIcon = null;
+                        Avalonia.Size detachedSize = default;
+                        try
+                        {
+                            var detachedPreview = new EntryPreview(
+                                tab.Preview.AllEntries.First(entry => entry.Name == imageName).Entry, temporaryCache);
+                            bool detachedLoaded = await WaitForAsync(() => detachedPreview.Icon is not null, TimeSpan.FromSeconds(20));
+                            Check(detachedLoaded, "A separate preview cache did not load a shell icon.");
+                            detachedIcon = detachedPreview.Icon!;
+                            detachedSize = detachedIcon.Size;
+                            Check(detachedSize.Width > 0 && detachedSize.Height > 0,
+                                "The detached Unicode icon had no size.");
+                            temporaryCache.Dispose();
+                            Check(detachedIcon.Size == detachedSize,
+                                "Disposing the preview cache destroyed a published icon.");
+                            Check(detachedPreview.Icon is null || detachedPreview.Icon.Size.Width > 0,
+                                "A disposed preview cache returned an unusable icon.");
+                        }
+                        finally
+                        {
+                            temporaryCache.Dispose();
+                        }
+
                         EntryPreview imageTile = image;
                         tab.SetTileView(true);
                         Dispatcher.UIThread.RunJobs();
@@ -784,10 +953,102 @@ internal static class Program
                         Task navigateBack = tab.NavigateAsync(directory);
                         await Task.WhenAll(navigateAway, navigateBack);
                         Dispatcher.UIThread.RunJobs();
-                        bool settled = await WaitForAsync(() => tab.ItemCount == names.Length && tab.Preview.AllEntries.All(entry => entry.Name != imageName || entry.Icon is null || true), TimeSpan.FromSeconds(20));
-                        Check(settled, "A quick navigation left a stale folder listing.");
+                        bool settled = await WaitForAsync(() =>
+                            string.Equals(tab.CurrentPath, directory, StringComparison.OrdinalIgnoreCase) &&
+                            tab.ItemCount == names.Length &&
+                            DisplayedPreviews(tab).Select(preview => preview.Entry.FullPath)
+                                .ToHashSet(StringComparer.Ordinal)
+                                .SetEquals(names.Select(name => Path.Combine(directory, name))) &&
+                            tab.Preview.AllEntries.All(entry => entry.Icon is not null), TimeSpan.FromSeconds(20));
+                        Check(settled, "A quick navigation left a stale folder listing or unfinished rows.");
                         Check(tab.Preview.AllEntries.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal).SetEquals(names),
                             "A quick navigation left stale entries in the list.");
+
+                        // Reported bug: a folder and its parent both fit in one tile row,
+                        // and the row cache used to keep showing the previous folder.
+                        Check(!tab.IsTileView, "The navigation check expects details mode.");
+                        await CheckNavigationInMode(tab, parentDirectory, unicodeChild, parentNames, unicodeChildNames);
+
+                        tab.SetTileView(true);
+                        Dispatcher.UIThread.RunJobs();
+                        await CheckNavigationInMode(tab, parentDirectory, unicodeChild, parentNames, unicodeChildNames);
+
+                        // A filter that keeps one row but changes the entries must redraw it.
+                        await tab.NavigateAsync(unicodeChild);
+                        Dispatcher.UIThread.RunJobs();
+                        CheckDisplayed(tab, unicodeChild, unicodeChildNames);
+                        await tab.SetFilterAsync("문서");
+                        Dispatcher.UIThread.RunJobs();
+                        CheckDisplayed(tab, unicodeChild, ["문서-日本語"]);
+                        await tab.SetFilterAsync(string.Empty);
+                        Dispatcher.UIThread.RunJobs();
+                        CheckDisplayed(tab, unicodeChild, unicodeChildNames);
+                        tab.SetTileView(false);
+                        Dispatcher.UIThread.RunJobs();
+
+                        // Generated shell commands are a MenuItem subclass. Without the base
+                        // style key the Fluent theme supplies no template, which is the
+                        // reported empty line in "더 보기".
+                        var favoriteItem = new ShellContextMenu.FavoriteMenuItem("속성", () => { });
+                        menuHost = new Window
+                        {
+                            Width = 320,
+                            Height = 160,
+                            ShowInTaskbar = false,
+                            Content = new StackPanel { Children = { favoriteItem } }
+                        };
+                        menuHost.Show();
+                        Dispatcher.UIThread.RunJobs();
+                        PropertyInfo? styleKey = typeof(Avalonia.StyledElement).GetProperty("StyleKey",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        Check(styleKey is not null &&
+                            ReferenceEquals(styleKey.GetValue(favoriteItem), typeof(Avalonia.Controls.MenuItem)),
+                            "A generated context-menu item is not styled as a MenuItem.");
+                        Check(favoriteItem.GetVisualChildren().Any(),
+                            "A generated context-menu item has no template.");
+                        favoriteItem.Measure(new Avalonia.Size(200, 30));
+                        Check(favoriteItem.DesiredSize.Width > 0 && favoriteItem.DesiredSize.Height > 0,
+                            "A generated context-menu item measured no header area.");
+                        Check(favoriteItem.Header is "속성",
+                            "A generated context-menu item lost its Unicode header.");
+                        menuHost.Close();
+                        menuHost = null;
+
+                        // The star action must reach the injected store without a warning.
+                        string favoriteDirectory = CreateCaseDirectory(sandbox, "favorites");
+                        string favoriteSettings = Path.Combine(sandbox, "favorites-settings");
+                        var favoriteStore = SettingsStore.CreateForDirectories([favoriteSettings]);
+                        MainWindow starredWindow = new(favoriteDirectory, favoriteStore);
+                        favoriteWindow = starredWindow;
+                        starredWindow.Show();
+                        bool favoriteReady = await WaitForAsync(() =>
+                            string.Equals(starredWindow.ActiveTab?.CurrentPath, favoriteDirectory, StringComparison.OrdinalIgnoreCase),
+                            TimeSpan.FromSeconds(20));
+                        Check(favoriteReady, "The starred window did not open the folder.");
+                        Avalonia.Controls.Button? star = starredWindow.FindControl<Avalonia.Controls.Button>("FavoriteButton");
+                        Check(star is not null, "The favorite button was not found.");
+                        star!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        Check(starredWindow.SettingsSaveFailure is null,
+                            $"Saving the favorite failed: {starredWindow.SettingsSaveFailure?.Message}");
+                        Check(star.Classes.Contains("starred"), "The current folder was not marked as a favorite.");
+                        Check(favoriteStore.Load().FavoriteFolders.Contains(favoriteDirectory, StringComparer.OrdinalIgnoreCase),
+                            "The favorite folder was not written to the settings store.");
+                        starredWindow.Close();
+                        favoriteWindow = null;
+                        Dispatcher.UIThread.RunJobs();
+
+                        // Reopening a window over the same store must keep the star.
+                        MainWindow restoredWindow = new(null, new SettingsStore(favoriteSettings));
+                        reopenedWindow = restoredWindow;
+                        restoredWindow.Show();
+                        bool restoredReady = await WaitForAsync(() =>
+                            string.Equals(restoredWindow.ActiveTab?.CurrentPath, favoriteDirectory, StringComparison.OrdinalIgnoreCase),
+                            TimeSpan.FromSeconds(20));
+                        Check(restoredReady, "The reopened window did not restore the starred folder.");
+                        Avalonia.Controls.Button? restoredStar = restoredWindow.FindControl<Avalonia.Controls.Button>("FavoriteButton");
+                        Check(restoredStar is not null && restoredStar.Classes.Contains("starred"),
+                            "The favorite did not survive reopening the window.");
                     }
                     catch (Exception error)
                     {
@@ -795,6 +1056,9 @@ internal static class Program
                     }
                     finally
                     {
+                        try { menuHost?.Close(); } catch (Exception) { }
+                        try { favoriteWindow?.Close(); } catch (Exception) { }
+                        try { reopenedWindow?.Close(); } catch (Exception) { }
                         try { window?.Close(); } catch (Exception) { }
                         disposableTab?.Dispose();
                         lifetime.Cancel();
@@ -830,6 +1094,97 @@ internal static class Program
             backgroundTestMayBeRunning = true;
             throw;
         }
+
+        // A cancelled native menu request must return before any popup is created.
+        Console.WriteLine("  " + await CheckCancelledNativeMenuAsync(directory));
+    }
+
+    private static async Task CheckNavigationInMode(ExplorerTab tab, string parentDirectory,
+        string childDirectory, string[] parentNames, string[] childNames)
+    {
+        string mode = tab.IsTileView ? "tiles" : "details";
+
+        await tab.NavigateAsync(parentDirectory);
+        Dispatcher.UIThread.RunJobs();
+        Check(string.Equals(tab.CurrentPath, parentDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: opening the parent folder landed on {tab.CurrentPath}.");
+        CheckDisplayed(tab, parentDirectory, parentNames);
+        Check(tab.SelectedCount == 0, $"{mode}: opening a folder kept the previous selection.");
+
+        // The address bar may hand over a trailing separator.
+        await tab.NavigateAsync(childDirectory + Path.DirectorySeparatorChar);
+        Dispatcher.UIThread.RunJobs();
+        Check(string.Equals(tab.CurrentPath, childDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: a trailing separator was kept as {tab.CurrentPath}.");
+        CheckDisplayed(tab, childDirectory, childNames);
+        Check(tab.SelectedCount == 0, $"{mode}: the previous folder's selection survived the navigation.");
+
+        string? up = ExplorerTab.ParentPath(tab.CurrentPath!);
+        Check(string.Equals(up, parentDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: the parent of {tab.CurrentPath} was computed as {up ?? "(null)"}.");
+        await tab.NavigateAsync(up!);
+        Dispatcher.UIThread.RunJobs();
+        Check(string.Equals(tab.CurrentPath, parentDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: going up landed on {tab.CurrentPath}.");
+        CheckDisplayed(tab, parentDirectory, parentNames);
+
+        await tab.GoBackAsync();
+        Dispatcher.UIThread.RunJobs();
+        Check(string.Equals(tab.CurrentPath, childDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: going back landed on {tab.CurrentPath}.");
+        CheckDisplayed(tab, childDirectory, childNames);
+
+        await tab.GoForwardAsync();
+        Dispatcher.UIThread.RunJobs();
+        Check(string.Equals(tab.CurrentPath, parentDirectory, StringComparison.OrdinalIgnoreCase),
+            $"{mode}: going forward landed on {tab.CurrentPath}.");
+        CheckDisplayed(tab, parentDirectory, parentNames);
+    }
+
+    private static IReadOnlyList<EntryPreview> DisplayedPreviews(ExplorerTab tab)
+    {
+        if (tab.IsTileView)
+        {
+            return tab.Preview.Items.ItemsSource is IEnumerable<IReadOnlyList<EntryPreview>> rows
+                ? rows.SelectMany(row => row).ToArray()
+                : [];
+        }
+        return tab.Preview.Items.ItemsSource is IEnumerable<EntryPreview> entries ? entries.ToArray() : [];
+    }
+
+    private static void CheckDisplayed(ExplorerTab tab, string directory, params string[] names)
+    {
+        IReadOnlyList<EntryPreview> displayed = DisplayedPreviews(tab);
+        string[] expected = names.Select(name => Path.Combine(directory, name)).ToArray();
+        Check(displayed.Count == expected.Length,
+            $"{directory}: {displayed.Count} entries are displayed instead of {expected.Length}.");
+        Check(displayed.Select(preview => preview.Entry.FullPath).ToHashSet(StringComparer.Ordinal).SetEquals(expected),
+            $"{directory}: the displayed entries do not match the folder contents.");
+        Check(displayed.All(preview => tab.Preview.AllEntries.Contains(preview)),
+            $"{directory}: a displayed entry still comes from a previous folder.");
+    }
+
+    private static async Task<string> CheckCancelledNativeMenuAsync(string directory)
+    {
+        string result;
+        try
+        {
+            result = await RunOnSta(() =>
+            {
+                using var session = ShellMenuSession.ForBackground(IntPtr.Zero, directory,
+                    new System.Drawing.Point(10, 10));
+                using var cancellation = new CancellationTokenSource();
+                cancellation.Cancel();
+                session.ShowOriginal(new System.Drawing.Point(10, 10), cancellation.Token);
+                return "a cancelled native menu request returned without opening a popup";
+            }).WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        catch (TimeoutException)
+        {
+            backgroundTestMayBeRunning = true;
+            throw;
+        }
+        return result;
     }
 
     private static async Task<bool> WaitForAsync(Func<bool> condition, TimeSpan timeout)
@@ -842,6 +1197,7 @@ internal static class Program
         }
         return condition();
     }
+
 
     private static string CreateCaseDirectory(string sandbox, string name)
     {

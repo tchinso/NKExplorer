@@ -17,11 +17,12 @@ namespace NKExplorer.UI;
 public sealed partial class MainWindow : Window
 {
     private readonly UserSettings settings;
-    private readonly SettingsStore settingsStore = new();
+    private readonly SettingsStore settingsStore;
     private readonly List<ExplorerTab> tabs = [];
     private readonly DispatcherTimer filterTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
     private readonly string? initialPath;
     private ExplorerTab? activeTab;
+    private CancellationTokenSource? contextMenuCancellation;
     private PixelRect normalBounds;
     private bool syncingControls;
     private bool initialTabOpened;
@@ -31,11 +32,15 @@ public sealed partial class MainWindow : Window
 
     public MainWindow() : this(null) { }
 
-    public MainWindow(string? initialPath)
+    public MainWindow(string? initialPath) : this(initialPath, null) { }
+
+    /// <summary>Creates a window over an explicit settings store, for tests.</summary>
+    internal MainWindow(string? initialPath, SettingsStore? settingsStore)
     {
         this.initialPath = initialPath;
+        this.settingsStore = settingsStore ?? new SettingsStore();
         InitializeComponent();
-        settings = settingsStore.Load();
+        settings = this.settingsStore.Load();
         RestoreWindowPlacement();
         normalBounds = new PixelRect(Position.X, Position.Y, (int)(Width * RenderScale), (int)(Height * RenderScale));
         filterTimer.Tick += async (_, _) =>
@@ -47,6 +52,10 @@ public sealed partial class MainWindow : Window
         Closing += OnWindowClosing;
         Closed += (_, _) => Cleanup();
         KeyDown += OnWindowKeyDown;
+        // A press anywhere in the window dismisses a native shell menu that is
+        // still open, including presses a child control already handled.
+        AddHandler(PointerPressedEvent, OnWindowPointerPressed,
+            Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
         PropertyChanged += (_, args) =>
         {
             if (args.Property == WindowStateProperty && WindowState == WindowState.Normal)
@@ -68,7 +77,7 @@ public sealed partial class MainWindow : Window
             (int)Math.Round(ClientSize.Width * RenderScale), (int)Math.Round(ClientSize.Height * RenderScale));
     }
 
-    private ExplorerTab? ActiveTab => activeTab;
+    internal ExplorerTab? ActiveTab => activeTab;
 
     private async Task InitializeAsync()
     {
@@ -346,7 +355,9 @@ public sealed partial class MainWindow : Window
                 var remove = new MenuItem { Header = "즐겨찾기에서 제거" };
                 remove.Click += (_, _) =>
                 {
-                    settings.FavoriteFolders.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+                    string normalized = ExplorerTab.NormalizePath(path);
+                    settings.FavoriteFolders.RemoveAll(item =>
+                        string.Equals(ExplorerTab.NormalizePath(item), normalized, StringComparison.OrdinalIgnoreCase));
                     RebuildSidebar();
                     UpdateControls();
                     SaveSettings();
@@ -358,27 +369,64 @@ public sealed partial class MainWindow : Window
         Sidebar.Children.Add(button);
     }
 
-    private bool IsFavorite(string path) => settings.FavoriteFolders.Any(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+    private bool IsFavorite(string path)
+    {
+        string normalized = ExplorerTab.NormalizePath(path);
+        return settings.FavoriteFolders.Any(item =>
+            string.Equals(ExplorerTab.NormalizePath(item), normalized, StringComparison.OrdinalIgnoreCase));
+    }
 
     private void ToggleFavorite()
     {
         if (ActiveTab?.CurrentPath is not { } path) return;
-        if (IsFavorite(path)) settings.FavoriteFolders.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
-        else settings.FavoriteFolders.Add(path);
+        string normalized = ExplorerTab.NormalizePath(path);
+        int removed = settings.FavoriteFolders.RemoveAll(item =>
+            string.Equals(ExplorerTab.NormalizePath(item), normalized, StringComparison.OrdinalIgnoreCase));
+        if (removed == 0) settings.FavoriteFolders.Add(normalized);
         RebuildSidebar();
         UpdateControls();
         SaveSettings();
     }
 
+    private void OnWindowPointerPressed(object? sender, PointerPressedEventArgs e) => CancelContextMenu();
+
+    /// <summary>Starts a new shell-menu request and cancels the previous one.</summary>
+    private CancellationTokenSource BeginContextMenuRequest()
+    {
+        CancellationTokenSource? previous = contextMenuCancellation;
+        var cancellation = new CancellationTokenSource();
+        contextMenuCancellation = cancellation;
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+        return cancellation;
+    }
+
+    /// <summary>Dismisses an open native shell menu without touching the worker.</summary>
+    private void CancelContextMenu()
+    {
+        CancellationTokenSource? cancellation = contextMenuCancellation;
+        if (cancellation is null) return;
+        contextMenuCancellation = null;
+        try { cancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+        cancellation.Dispose();
+    }
+
     private void ShowContextMenu(ExplorerTab tab, ExplorerContextRequest request)
     {
         if (tab.CurrentPath is null) return;
+        CancellationTokenSource cancellation = BeginContextMenuRequest();
         try
         {
             if (request.Background)
-                ShellContextMenu.ShowBackground(this, tab.CurrentPath, request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings);
+                ShellContextMenu.ShowBackground(this, tab.CurrentPath, request.ScreenPoint,
+                    settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
             else
-                ShellContextMenu.Show(this, tab.SelectedEntries().Select(entry => entry.FullPath).ToArray(), request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings);
+                ShellContextMenu.Show(this, tab.SelectedEntries().Select(entry => entry.FullPath).ToArray(),
+                    request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
         }
         catch (Exception exception) { ShowError("메뉴를 열 수 없습니다.", exception); }
     }
@@ -410,11 +458,11 @@ public sealed partial class MainWindow : Window
 
     private async Task GoUpAsync()
     {
-        if (ActiveTab?.CurrentPath is not { } current) return;
+        ExplorerTab? tab = ActiveTab;
+        if (tab?.CurrentPath is not { } current) return;
         try
         {
-            string? parent = Directory.GetParent(current)?.FullName;
-            if (parent is not null) await ActiveTab.NavigateAsync(parent);
+            if (ExplorerTab.ParentPath(current) is { } parent) await tab.NavigateAsync(parent);
         }
         catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
         { ShowError("상위 폴더로 이동할 수 없습니다.", exception); }
@@ -686,6 +734,7 @@ public sealed partial class MainWindow : Window
     private void Cleanup()
     {
         closing = true;
+        CancelContextMenu();
         filterTimer.Stop();
         foreach (ExplorerTab tab in tabs.ToArray())
         {

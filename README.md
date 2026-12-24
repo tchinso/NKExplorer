@@ -42,6 +42,9 @@ NyanKatSoft의 Windows 파일 관리자입니다. 화면은 AvaloniaUI로 만들
 1. `%APPDATA%\NyanKatSoft\NKExplorer\settings.json`
 2. `%LOCALAPPDATA%\NyanKatSoft\NKExplorer\settings.json`
 3. `%USERPROFILE%\.NKExplorer\settings.json`
+4. `<실행 파일 폴더>\.NKExplorer\<현재 Windows 사용자 SID>\settings.json`
+
+네 번째 후보는 앞의 세 후보에 모두 저장할 수 없을 때만 쓰는 마지막 수단입니다. 실행 파일과 같은 폴더에 두고 사용자 SID로 다시 나누므로, 여러 사용자가 함께 쓰는 설치 폴더에서도 설정이 섞이지 않습니다. 현재 사용자 SID를 읽을 수 없거나 실행 파일 폴더가 로컬 절대 경로가 아니면(네트워크 공유 실행 등) 이 후보는 만들지 않습니다. 파일은 앞의 후보가 모두 실패한 뒤에만 만듭니다.
 
 시작할 때는 후보 중 정상적으로 읽히는 설정 파일 가운데 가장 최근에 수정된 것을 사용합니다(시각이 같으면 앞 순서). 새로 저장할 때는 마지막으로 성공한 위치를 먼저 시도하고, 디렉터리 생성·임시 파일 쓰기·같은 폴더 안의 이름 바꾸기(원자적 교체)가 `UnauthorizedAccessException`, `IOException`, `SecurityException`으로 실패하면 다음 후보로 넘어갑니다. 기존에 정상 저장된 다른 후보의 파일은 지우지 않습니다.
 

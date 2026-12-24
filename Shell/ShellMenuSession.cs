@@ -141,6 +141,7 @@ internal sealed class ShellMenuSession : IDisposable
             string label = ReadLabel(menu, index, info.TextLength);
             if (string.IsNullOrWhiteSpace(label)) continue; // owner-drawn items may have no text
             string plainLabel = MenuTranslations.RemoveMnemonics(label);
+            if (string.IsNullOrWhiteSpace(plainLabel)) continue; // the label was only a mnemonic
             uint? command = info.Id >= NativeShell.FirstCommand && info.Id <= NativeShell.LastCommand
                 ? info.Id - NativeShell.FirstCommand : null;
             string? verb = command is uint commandId ? GetVerb(commandId) : null;
@@ -216,16 +217,38 @@ internal sealed class ShellMenuSession : IDisposable
         Marshal.ThrowExceptionForHR(contextMenu.InvokeCommand(ref info));
     }
 
-    internal void ShowOriginal(Point location)
+    /// <summary>Shows the untouched native shell menu until it closes or is cancelled.</summary>
+    internal void ShowOriginal(Point location, CancellationToken cancellationToken)
     {
         if (contextMenu is null || nativeMenu == IntPtr.Zero) return;
+        if (cancellationToken.IsCancellationRequested) return;
         // Some shell extensions draw their own menu items or generate them only
         // as native messages arrive. Keep an escape hatch that lets them do so.
         using var window = new ShellMenuMessageWindow(contextMenu);
+        IntPtr handle = window.Handle;
+        // The popup runs its own nested message loop, so dismissal has to arrive
+        // as a window message handled on this same shell STA.
+        using var registration = cancellationToken.Register(
+            () => NativeShell.PostMessage(handle, NativeShell.WmCancelMode, IntPtr.Zero, IntPtr.Zero));
+        if (cancellationToken.IsCancellationRequested) return;
         const uint returnCommand = 0x0100;
         const uint allowRightButton = 0x0002;
-        uint selected = NativeShell.TrackPopupMenuEx(nativeMenu, returnCommand | allowRightButton,
-            location.X, location.Y, window.Handle, IntPtr.Zero);
+        uint selected;
+        try
+        {
+            // Without foreground ownership the popup can stay visible after the
+            // user moves on, so claim it immediately before modelling the menu.
+            _ = NativeShell.SetForegroundWindow(handle);
+            selected = NativeShell.TrackPopupMenuEx(nativeMenu, returnCommand | allowRightButton,
+                location.X, location.Y, handle, IntPtr.Zero);
+        }
+        finally
+        {
+            _ = NativeShell.PostMessage(handle, NativeShell.WmNull, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        // A cancelled or empty choice is an ordinary dismissal, not a command.
+        if (window.IsCancelled || cancellationToken.IsCancellationRequested) return;
         if (selected >= NativeShell.FirstCommand && selected <= NativeShell.LastCommand)
             Invoke(selected - NativeShell.FirstCommand);
     }
@@ -249,6 +272,7 @@ internal sealed class ShellMenuMessageWindow : NativeWindow, IDisposable
 {
     private readonly NativeShell.IContextMenu2? menu2;
     private readonly NativeShell.IContextMenu3? menu3;
+    private bool cancelled;
 
     internal ShellMenuMessageWindow(NativeShell.IContextMenu menu)
     {
@@ -259,8 +283,17 @@ internal sealed class ShellMenuMessageWindow : NativeWindow, IDisposable
         CreateHandle(new CreateParams());
     }
 
+    internal bool IsCancelled => cancelled;
+
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == NativeShell.WmCancelMode)
+        {
+            // WM_CANCELMODE arrives on the thread that owns the popup's loop, which
+            // is the only thread allowed to end that menu.
+            cancelled = true;
+            _ = NativeShell.EndMenu();
+        }
         if (message.Msg is NativeShell.InitMenuPopup or NativeShell.DrawItem or
             NativeShell.MeasureItem or NativeShell.MenuCharacter)
         {
