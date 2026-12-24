@@ -319,11 +319,12 @@ internal static class PathAndClickTests
             window.SettingsForTests.FontSize = 13;
             window.SettingsForTests.TileItemSpacing = 8;
             await window.ApplySettingsAsync();
-            await Task.Delay(80);
+            await Task.Delay(150);
             Dispatcher.UIThread.RunJobs();
-            Border? recentRow = await FindVisualAsync<Border>(tab.Preview,
-                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
-            Check(recentRow?.Background is SolidColorBrush { Color: var defaultHighlight } && defaultHighlight != Colors.Transparent &&
+            Border? recentRow = await WaitForRecentRowAsync(tab, color =>
+                color == Color.Parse("#B9DCFF") || color == Color.Parse("#245781"));
+            Color defaultHighlight = (recentRow?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
+            Check(recentRow is not null && defaultHighlight != Colors.Transparent &&
                 (defaultHighlight == Color.Parse("#B9DCFF") || defaultHighlight == Color.Parse("#245781")),
                 "A recent folder row did not fill its whole background with the theme highlight color.");
             Color defaultColor = ((SolidColorBrush)recentRow!.Background!).Color;
@@ -336,10 +337,7 @@ internal static class PathAndClickTests
 
             window.SettingsForTests.RecentFolderBackground = "#FFCC00";
             await window.ApplySettingsAsync();
-            await Task.Delay(80);
-            Dispatcher.UIThread.RunJobs();
-            recentRow = await FindVisualAsync<Border>(tab.Preview,
-                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            recentRow = await WaitForRecentRowAsync(tab, color => color == Color.Parse("#FFCC00"));
             recentName = recentRow?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("fileName"));
             Check(recentRow?.Background is SolidColorBrush { Color: var customHighlight } && customHighlight == Color.Parse("#FFCC00"),
                 "A custom recent-folder color was not applied to the whole details row.");
@@ -380,10 +378,7 @@ internal static class PathAndClickTests
             window.SettingsForTests.RecentFolderBackground = null;
             window.SettingsForTests.ExplorerBackground = "#202020";
             await window.ApplySettingsAsync();
-            await Task.Delay(80);
-            Dispatcher.UIThread.RunJobs();
-            recentRow = await FindVisualAsync<Border>(tab.Preview,
-                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            recentRow = await WaitForRecentRowAsync(tab, color => color == Color.Parse("#245781"));
             recentName = recentRow?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("fileName"));
             Color darkHighlight = (recentRow?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
             Color darkForeground = (recentName?.Foreground as SolidColorBrush)?.Color ?? Colors.Transparent;
@@ -398,8 +393,8 @@ internal static class PathAndClickTests
             Dispatcher.UIThread.RunJobs();
             Check(window.ExplorerBorder.Resources.Count == 0,
                 "Resetting the highlight color left a local override behind.");
-            recentRow = await FindVisualAsync<Border>(tab.Preview,
-                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            recentRow = await WaitForRecentRowAsync(tab, color =>
+                color == Color.Parse("#B9DCFF") || color == Color.Parse("#245781"));
             Color restoredHighlight = (recentRow?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
             Check(restoredHighlight == Color.Parse("#B9DCFF") || restoredHighlight == Color.Parse("#245781"),
                 "The theme default recent highlight was not restored.");
@@ -447,6 +442,20 @@ internal static class PathAndClickTests
         }
         Check(offStore.LoadRecent().SequenceEqual([folders[7]]),
             "Closing a window with saving off changed recent.json.");
+    }
+
+    private static async Task<Border?> WaitForRecentRowAsync(ExplorerTab tab, Func<Color, bool>? colorMatches = null)
+    {
+        for (int attempt = 0; attempt < 300; attempt++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            Border? row = tab.Preview.GetVisualDescendants().OfType<Border>()
+                .FirstOrDefault(border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            if (row?.Background is SolidColorBrush brush && (colorMatches is null || colorMatches(brush.Color))) return row;
+            await Task.Delay(15);
+        }
+        Dispatcher.UIThread.RunJobs();
+        return null;
     }
 
     private static async Task<T?> FindVisualAsync<T>(Visual root, Func<T, bool> match) where T : Visual

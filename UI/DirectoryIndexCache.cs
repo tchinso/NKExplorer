@@ -428,6 +428,68 @@ internal sealed class DirectoryIndexCache : IDisposable
         });
     }
 
+    /// <summary>
+    /// Captures the completed snapshots relevant to one view (containing or below
+    /// the current folder) under a single lock. Folder-size lookups made later
+    /// never take the cache lock and still honor the deepest independently
+    /// indexed folder, matching GetFolderSize's nearest-root rule.
+    /// </summary>
+    internal FolderSizeLookup CaptureFolderSizeLookup(string? directoryPath)
+    {
+        string? normalized = NormalizeOrNull(directoryPath);
+        if (normalized is null) return FolderSizeLookup.Empty;
+        lock (stateLock)
+        {
+            var snapshots = new List<DirectoryIndexSnapshot>();
+            foreach (IndexedRoot root in roots)
+            {
+                DirectoryIndexSnapshot snapshot = root.Snapshot;
+                if (IsUnderOrEqual(snapshot.Root, normalized) || IsUnderOrEqual(normalized, snapshot.Root))
+                    snapshots.Add(snapshot);
+            }
+            return new FolderSizeLookup(normalized, snapshots);
+        }
+    }
+
+    internal sealed class FolderSizeLookup
+    {
+        internal static readonly FolderSizeLookup Empty = new(null, []);
+        private readonly string? currentPath;
+        private readonly DirectoryIndexSnapshot[] snapshots;
+
+        internal FolderSizeLookup(string? currentPath, IEnumerable<DirectoryIndexSnapshot> snapshots)
+        {
+            this.currentPath = currentPath;
+            this.snapshots = snapshots.ToArray();
+            Current = null;
+            if (currentPath is null) return;
+            foreach (DirectoryIndexSnapshot snapshot in this.snapshots)
+            {
+                if (!IsUnderOrEqual(currentPath, snapshot.Root)) continue;
+                if (Current is null || snapshot.Root.Length > Current.Root.Length) Current = snapshot;
+            }
+        }
+
+        internal DirectoryIndexSnapshot? Current { get; }
+        internal bool HasSnapshots => snapshots.Length > 0;
+
+        internal long? GetTotalSize(string folderPath)
+        {
+            string normalized;
+            try { normalized = DirectoryIndexSnapshot.NormalizePath(folderPath); }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+            { return null; }
+            DirectoryIndexSnapshot? best = null;
+            foreach (DirectoryIndexSnapshot snapshot in snapshots)
+            {
+                if (!IsUnderOrEqual(normalized, snapshot.Root)) continue;
+                if (!snapshot.IsIndexedFolderNormalized(normalized)) continue;
+                if (best is null || snapshot.Root.Length > best.Root.Length) best = snapshot;
+            }
+            return best?.GetTotalSizeNormalized(normalized);
+        }
+    }
+
     private static string? NormalizeOrNull(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;

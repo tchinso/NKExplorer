@@ -27,7 +27,7 @@ public sealed partial class ExplorerView : UserControl
         TileCellWidth = width;
         RebuildTileRows(force: true);
     }
-    private readonly List<EntryPreview> entries = [];
+    private IReadOnlyList<EntryPreview> entries = Array.Empty<EntryPreview>();
     private readonly HashSet<EntryPreview> tileSelection = [];
     private readonly HashSet<string> selectedPaths = new(StringComparer.OrdinalIgnoreCase);
     private DataTemplate? detailsTemplate;
@@ -44,7 +44,8 @@ public sealed partial class ExplorerView : UserControl
     private bool doubleClickBackgroundUp;
     private readonly DispatcherTimer singleClickTimer = new();
     private EntryPreview? pendingOpenPreview;
-    private string visibleColumns = "*,150,110,100,110,90";
+    private const string DefaultDetailsColumns = "*,150,110,100,110,90";
+    private string visibleColumns = DefaultDetailsColumns;
 
     public ExplorerView()
     {
@@ -71,7 +72,12 @@ public sealed partial class ExplorerView : UserControl
             UpdateDetailsColumns();
         };
         List.ContainerPrepared += (_, args) =>
+        {
+            // Full-width details already use the XAML default columns; posting a
+            // job for every prepared container is pure overhead in that common case.
+            if (visibleColumns == DefaultDetailsColumns) return;
             Dispatcher.UIThread.Post(() => ApplyDetailColumnsTo(args.Container), DispatcherPriority.Loaded);
+        };
         singleClickTimer.Tick += (_, _) => CompletePendingOpen();
         UpdateDetailsColumns();
     }
@@ -118,16 +124,23 @@ public sealed partial class ExplorerView : UserControl
     {
         HeaderGrid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
         foreach (Grid grid in List.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Classes.Contains("detailGrid")))
-            grid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+            ApplyDetailColumns(grid);
     }
 
     private void ApplyDetailColumnsTo(Control? container)
     {
         if (container is null) return;
-        if (container is Grid self && self.Classes.Contains("detailGrid"))
-            self.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+        if (container is Grid self && self.Classes.Contains("detailGrid")) ApplyDetailColumns(self);
         foreach (Grid grid in container.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Classes.Contains("detailGrid")))
-            grid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+            ApplyDetailColumns(grid);
+    }
+
+    /// <summary>Only replaces column definitions when they actually differ, avoiding layout churn.</summary>
+    private void ApplyDetailColumns(Grid grid)
+    {
+        if (grid.Tag is string applied && applied == visibleColumns) return;
+        grid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+        grid.Tag = visibleColumns;
     }
 
     /// <summary>How long a single click waits to tell an open from the first half of a rename double-click.</summary>
@@ -204,8 +217,7 @@ public sealed partial class ExplorerView : UserControl
         syncingSelection = true;
         try
         {
-            entries.Clear();
-            entries.AddRange(value);
+            entries = value;
             anchor = null;
             pressedPreview = null;
             // Previews of the previous folder must not keep selection flags or
@@ -213,7 +225,7 @@ public sealed partial class ExplorerView : UserControl
             ClearTileSelection();
             if (!tileView)
             {
-                List.ItemsSource = value;
+                List.ItemsSource = entries;
                 List.SelectedItems?.Clear();
             }
         }
@@ -312,6 +324,11 @@ public sealed partial class ExplorerView : UserControl
     /// <summary>Clears loaded icons and asks the currently displayed rows for fresh ones.</summary>
     internal void RefreshIcons()
     {
+        if (entries is PreviewEntryList lazy)
+        {
+            foreach (EntryPreview preview in lazy.CreatedPreviews) preview.ResetIcon();
+            return;
+        }
         foreach (EntryPreview preview in entries) preview.ResetIcon();
     }
 
@@ -337,8 +354,16 @@ public sealed partial class ExplorerView : UserControl
             try
             {
                 List.SelectedItems?.Clear();
-                foreach (EntryPreview preview in entries)
-                    if (selectedPaths.Contains(preview.Entry.FullPath)) List.SelectedItems!.Add(preview);
+                if (entries is PreviewEntryList lazy)
+                {
+                    foreach (int index in lazy.FindIndexes(selectedPaths))
+                        List.SelectedItems!.Add(lazy[index]);
+                }
+                else
+                {
+                    foreach (EntryPreview preview in entries)
+                        if (selectedPaths.Contains(preview.Entry.FullPath)) List.SelectedItems!.Add(preview);
+                }
             }
             finally { syncingSelection = false; }
         }
@@ -365,20 +390,37 @@ public sealed partial class ExplorerView : UserControl
 
     private void ApplyPathSelection()
     {
+        if (selectedPaths.Count == 0) return;
         syncingSelection = true;
         try
         {
             List.SelectedItems?.Clear();
             ClearTileSelection();
-            foreach (EntryPreview preview in entries)
+            if (entries is PreviewEntryList lazy)
             {
-                if (!selectedPaths.Contains(preview.Entry.FullPath)) continue;
-                if (tileView)
+                foreach (int index in lazy.FindIndexes(selectedPaths))
                 {
-                    preview.IsSelected = true;
-                    tileSelection.Add(preview);
+                    EntryPreview preview = lazy[index];
+                    if (tileView)
+                    {
+                        preview.IsSelected = true;
+                        tileSelection.Add(preview);
+                    }
+                    else List.SelectedItems!.Add(preview);
                 }
-                else List.SelectedItems!.Add(preview);
+            }
+            else
+            {
+                foreach (EntryPreview preview in entries)
+                {
+                    if (!selectedPaths.Contains(preview.Entry.FullPath)) continue;
+                    if (tileView)
+                    {
+                        preview.IsSelected = true;
+                        tileSelection.Add(preview);
+                    }
+                    else List.SelectedItems!.Add(preview);
+                }
             }
         }
         finally { syncingSelection = false; }
@@ -388,6 +430,15 @@ public sealed partial class ExplorerView : UserControl
     {
         foreach (EntryPreview preview in tileSelection) preview.IsSelected = false;
         tileSelection.Clear();
+    }
+
+    /// <summary>Finds a preview without scanning a large lazy list when it carries a generation.</summary>
+    private int IndexOfPreview(EntryPreview preview)
+    {
+        if (entries is PreviewEntryList lazy) return lazy.IndexOf(preview);
+        for (int index = 0; index < entries.Count; index++)
+            if (ReferenceEquals(entries[index], preview)) return index;
+        return -1;
     }
 
     private void RebuildTileRows(bool force = false)
@@ -403,15 +454,11 @@ public sealed partial class ExplorerView : UserControl
             return;
         }
         int perRow = Math.Max(1, (int)((width - 12) / TileCellWidth));
-        int rowCount = entries.Count == 0 ? 0 : (entries.Count + perRow - 1) / perRow;
-        if (!force && perRow == lastRowCount && List.ItemsSource is IReadOnlyList<IReadOnlyList<EntryPreview>> existing
-            && existing.Count == rowCount) return;
+        if (!force && perRow == lastRowCount && List.ItemsSource is TileRowList existing && existing.Matches(entries, perRow))
+            return;
 
         lastRowCount = perRow;
-        var rows = new List<IReadOnlyList<EntryPreview>>(rowCount);
-        for (int start = 0; start < entries.Count; start += perRow)
-            rows.Add(entries.GetRange(start, Math.Min(perRow, entries.Count - start)));
-        List.ItemsSource = rows;
+        List.ItemsSource = new TileRowList(entries, perRow);
     }
 
     private void OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -637,7 +684,8 @@ public sealed partial class ExplorerView : UserControl
         if (e.KeyModifiers.HasFlag(KeyModifiers.Alt) && e.Key is Key.Left or Key.Right or Key.Up or Key.Down)
             return false;
         int perRow = Math.Max(1, lastRowCount);
-        int current = SelectedPreviews.Count > 0 ? entries.IndexOf(SelectedPreviews[0]) : -1;
+        IReadOnlyList<EntryPreview> selectedTile = SelectedPreviews;
+        int current = selectedTile.Count > 0 ? IndexOfPreview(selectedTile[0]) : -1;
         int next = e.Key switch
         {
             Key.Left => current < 0 ? 0 : Math.Max(0, current - 1),
@@ -769,8 +817,8 @@ public sealed partial class ExplorerView : UserControl
 
     private void SelectRange(EntryPreview from, EntryPreview to)
     {
-        int start = entries.IndexOf(from);
-        int end = entries.IndexOf(to);
+        int start = IndexOfPreview(from);
+        int end = IndexOfPreview(to);
         if (start < 0 || end < 0) return;
         if (start > end) (start, end) = (end, start);
         if (!tileView)
@@ -817,6 +865,36 @@ public sealed partial class ExplorerView : UserControl
 
     [DllImport("user32.dll")]
     private static extern uint GetDoubleClickTime();
+}
+
+/// <summary>A read-only tile row over a slice of the shared preview list; no per-row copies.</summary>
+internal sealed class TileRowView : IReadOnlyList<EntryPreview>
+{
+    private readonly IReadOnlyList<EntryPreview> source;
+    private readonly int start;
+    private readonly int count;
+
+    internal TileRowView(IReadOnlyList<EntryPreview> source, int start, int count)
+    {
+        this.source = source;
+        this.start = start;
+        this.count = Math.Max(0, count);
+    }
+
+    public int Count => count;
+    public EntryPreview this[int index]
+    {
+        get
+        {
+            if ((uint)index >= (uint)count) throw new ArgumentOutOfRangeException(nameof(index));
+            return source[start + index];
+        }
+    }
+    public IEnumerator<EntryPreview> GetEnumerator()
+    {
+        for (int index = 0; index < count; index++) yield return source[start + index];
+    }
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
 /// <summary>A request to open the shell menu at a screen position.</summary>

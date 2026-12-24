@@ -21,8 +21,9 @@ public sealed class DirectoryIndexService
     private readonly Func<string, CancellationToken, IReadOnlyList<FileEntry>> reader;
     private readonly Func<string, INtfsVolumeProvider?>? volumeProviderFactory;
     private readonly IIndexClock clock;
+    private readonly bool usesDefaultReader;
 
-    public DirectoryIndexService() : this(DefaultReader, CreateNativeVolumeProvider, new StopwatchIndexClock()) { }
+    public DirectoryIndexService() : this(DefaultReader, CreateNativeVolumeProvider, new StopwatchIndexClock(), true) { }
 
     /// <summary>Replaces directory enumeration for deterministic tests; no volume access occurs.</summary>
     internal DirectoryIndexService(Func<string, CancellationToken, IReadOnlyList<FileEntry>> reader)
@@ -30,13 +31,14 @@ public sealed class DirectoryIndexService
 
     /// <summary>Injects an optional volume provider and clock; a null provider never probes a volume.</summary>
     internal DirectoryIndexService(Func<string, CancellationToken, IReadOnlyList<FileEntry>> reader,
-        Func<string, INtfsVolumeProvider?>? volumeProviderFactory, IIndexClock clock)
+        Func<string, INtfsVolumeProvider?>? volumeProviderFactory, IIndexClock clock, bool usesDefaultReader = false)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(clock);
         this.reader = reader;
         this.volumeProviderFactory = volumeProviderFactory;
         this.clock = clock;
+        this.usesDefaultReader = usesDefaultReader;
     }
 
     public Task<DirectoryIndexSnapshot> BuildAsync(string root, IProgress<IndexProgress>? progress = null,
@@ -72,30 +74,17 @@ public sealed class DirectoryIndexService
         long bytes = 0;
         long entriesDiscovered = 0;
         bool volumeAttempted = false;
+        int degree = DefaultParallelDegree(root);
 
-        while (pending.Count > 0)
+        void ProcessFolder(string path, int depth, IReadOnlyList<FileEntry>? children, Exception? error)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            (string path, int depth) = pending.Dequeue();
-            IReadOnlyList<FileEntry> children;
-            try
+            if (children is null)
             {
-                children = reader(path, cancellationToken);
+                if (error is OperationCanceledException) throw error;
+                if (depth == 0) throw error ?? new IOException("루트 폴더를 읽을 수 없습니다.");
+                // The parent's folder entry stays; the aggregate step marks it incomplete.
+                return;
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception error) when (error is UnauthorizedAccessException or IOException or
-                System.Security.SecurityException)
-            {
-                if (depth == 0) throw;
-                // The parent's folder entry stays; the aggregate step sees no scanned
-                // state for this path and marks the parent's total incomplete.
-                continue;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
             var folder = new IndexFolderProgress();
             progressByPath[path] = folder;
             scannedEntries.Add(depth == 0 ? null : entriesByPath.GetValueOrDefault(path));
@@ -120,38 +109,71 @@ public sealed class DirectoryIndexService
                 }
                 else
                 {
-                    try
-                    {
-                        folder.DirectBytes = checked(folder.DirectBytes + child.Length);
-                    }
-                    catch (OverflowException)
-                    {
-                        // An unrepresentable total must not turn into an exact size.
-                        folder.DirectComplete = false;
-                        folder.MissingDirect = Math.Max(1, folder.MissingDirect);
-                    }
+                    // Byte totals and overflow are computed once by IndexScanBuilder.
                     fileCount++;
                     bytes = unchecked(bytes + child.Length);
                 }
             }
-
             progress?.Report(new IndexProgress(fileCount, directoryCount, bytes));
+        }
 
-            // The optional volume route is probed at most once per explicit build,
-            // only after an ordinary directory enumeration completed.
-            if (!volumeAttempted && volumeProviderFactory is not null)
+        IndexedScan? TryProbeVolume()
+        {
+            if (volumeAttempted || volumeProviderFactory is null) return null;
+            var measurement = new IndexMeasurement((int)directoryCount, fileCount, entriesDiscovered,
+                pending.Count, clock.ElapsedMilliseconds);
+            if (!IndexStrategy.ShouldProbe(measurement)) return null;
+            volumeAttempted = true;
+            return TryAccelerate(root, measurement, entries, entriesByPath, accessibleKnown, progress, cancellationToken);
+        }
+
+        while (pending.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // Only the default reader on a local fixed drive uses a bounded batch.
+            // Results are still merged strictly in queue order, so traversal and
+            // every resulting total stay identical to the serial path.
+            if (degree > 1 && pending.Count >= 16)
             {
-                var measurement = new IndexMeasurement((int)directoryCount, fileCount, entriesDiscovered,
-                    pending.Count, clock.ElapsedMilliseconds);
-                if (IndexStrategy.ShouldProbe(measurement))
+                int batchCount = Math.Min(degree, pending.Count);
+                var batch = new (string Path, int Depth)[batchCount];
+                for (int index = 0; index < batchCount; index++) batch[index] = pending.Dequeue();
+                var results = new IReadOnlyList<FileEntry>?[batchCount];
+                var errors = new Exception?[batchCount];
+                var options = new ParallelOptions { MaxDegreeOfParallelism = batchCount, CancellationToken = cancellationToken };
+                Parallel.For(0, batchCount, options, index =>
                 {
-                    volumeAttempted = true;
-                    IndexedScan? candidate = TryAccelerate(root, measurement, entries, entriesByPath,
-                        accessibleKnown, progress, cancellationToken);
-                    if (candidate is not null)
-                        return IndexScanBuilder.Build(root, candidate, cancellationToken);
+                    try { results[index] = reader(batch[index].Path, cancellationToken); }
+                    catch (OperationCanceledException canceled) { errors[index] = canceled; }
+                    catch (Exception exception) when (exception is UnauthorizedAccessException or IOException or
+                        System.Security.SecurityException) { errors[index] = exception; }
+                });
+                for (int index = 0; index < batchCount; index++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ProcessFolder(batch[index].Path, batch[index].Depth, results[index], errors[index]);
                 }
+                IndexedScan? candidateAfterBatch = TryProbeVolume();
+                if (candidateAfterBatch is not null)
+                    return IndexScanBuilder.Build(root, candidateAfterBatch, cancellationToken);
+                continue;
             }
+
+            (string path, int depth) = pending.Dequeue();
+            IReadOnlyList<FileEntry>? children;
+            Exception? failure = null;
+            try { children = reader(path, cancellationToken); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException or
+                System.Security.SecurityException)
+            {
+                children = null;
+                failure = error;
+            }
+            ProcessFolder(path, depth, children, failure);
+            IndexedScan? candidate = TryProbeVolume();
+            if (candidate is not null)
+                return IndexScanBuilder.Build(root, candidate, cancellationToken);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -168,6 +190,23 @@ public sealed class DirectoryIndexService
             if (!folder.DirectComplete) data.IncompleteDirectories.Add(path);
         }
         return IndexScanBuilder.Build(root, data, cancellationToken);
+    }
+
+    /// <summary>The bounded enumeration degree for the default reader on a local fixed drive.</summary>
+    private int DefaultParallelDegree(string root)
+    {
+        if (!usesDefaultReader || volumeProviderFactory is null) return 1;
+        try
+        {
+            string? rootPath = Path.GetPathRoot(root);
+            if (string.IsNullOrEmpty(rootPath)) return 1;
+            return new DriveInfo(rootPath).DriveType == DriveType.Fixed ? 2 : 1;
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException
+            or NotSupportedException)
+        {
+            return 1;
+        }
     }
 
     private IndexedScan? TryAccelerate(string root, in IndexMeasurement measurement,
@@ -193,6 +232,11 @@ public sealed class DirectoryIndexService
         {
             // A capability or native failure leaves the ordinary queue in charge.
             return null;
+        }
+        finally
+        {
+            // The provider owns the native volume session; release it on every exit.
+            (provider as IDisposable)?.Dispose();
         }
     }
 
@@ -229,105 +273,90 @@ internal sealed class IndexedScan
     }
 }
 
-/// <summary>Shared reverse aggregation and snapshot construction for both traversal routes.</summary>
+/// <summary>Snapshot construction: folder hierarchy, bottom-up totals and scoped search support.</summary>
 internal static class IndexScanBuilder
 {
-    private readonly record struct FolderState(long Bytes, bool Complete, int Missing, int Depth);
-
     internal static DirectoryIndexSnapshot Build(string root, IndexedScan data, CancellationToken cancellationToken)
     {
-        // Successfully enumerated folders and the incomplete markers attached to them.
-        var scanned = new Dictionary<string, (bool Complete, int Missing, int Depth)>(StringComparer.OrdinalIgnoreCase);
-        foreach (IndexedEntry? folder in data.ScannedDirectories)
+        string normalizedRoot = DirectoryIndexSnapshot.NormalizePath(root);
+        var folderIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var folders = new List<DirectoryIndexSnapshot.FolderNode>(Math.Max(1, data.ScannedDirectories.Count));
+        folderIds[normalizedRoot] = 0;
+        folders.Add(new DirectoryIndexSnapshot.FolderNode(normalizedRoot, -1, null, false));
+        foreach (IndexedEntry? entry in data.ScannedDirectories)
         {
-            string path = folder?.FullPath ?? root;
-            int depth = folder?.Depth ?? 0;
-            scanned[path] = (
-                !data.IncompleteDirectories.Contains(path),
-                data.MissingDirectChildren.TryGetValue(path, out int missing) ? missing : 0,
-                depth);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (entry is null) continue;
+            string path = Path.TrimEndingDirectorySeparator(entry.FullPath);
+            if (path.Length == 0 || folderIds.ContainsKey(path)) continue;
+            string parentPath = entry.ParentPath is { Length: > 0 } parent && !string.IsNullOrEmpty(parent)
+                ? Path.TrimEndingDirectorySeparator(parent) : normalizedRoot;
+            int parentId = folderIds.TryGetValue(parentPath, out int found) ? found : 0;
+            var node = new DirectoryIndexSnapshot.FolderNode(path, parentId, entry, entry.SelfHidden)
+            {
+                Hidden = entry.SelfHidden || folders[parentId].Hidden,
+                Complete = !data.IncompleteDirectories.Contains(path),
+                Missing = data.MissingDirectChildren.TryGetValue(path, out int missing) ? missing : 0
+            };
+            folderIds[path] = folders.Count;
+            folders.Add(node);
+            folders[parentId].ChildFolders.Add(folders.Count - 1);
         }
 
-        var directBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        var childDirectories = new Dictionary<string, List<IndexedEntry>>(StringComparer.OrdinalIgnoreCase);
-        int walk = 0;
+        int walked = 0;
+        long fileCount = 0;
         foreach (IndexedEntry entry in data.Entries)
         {
-            if ((++walk & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
-            if (entry.ParentPath is not { } parent || !scanned.ContainsKey(parent)) continue;
+            if ((++walked & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
+            if (!entry.IsDirectory) fileCount++;
+            if (entry.ParentPath is not { } rawParent) continue;
+            string parentPath = Path.TrimEndingDirectorySeparator(rawParent);
+            if (!folderIds.TryGetValue(parentPath, out int parentId)) continue;
+            DirectoryIndexSnapshot.FolderNode parent = folders[parentId];
+            parent.Children.Add(entry);
             if (entry.IsDirectory)
             {
                 if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                if (!childDirectories.TryGetValue(parent, out List<IndexedEntry>? list))
-                    childDirectories[parent] = list = [];
-                list.Add(entry);
+                if (!folderIds.ContainsKey(entry.FullPath))
+                {
+                    // A traversable folder that was never enumerated makes its parent incomplete.
+                    parent.Complete = false;
+                    parent.Missing = parent.Missing == int.MaxValue ? int.MaxValue : parent.Missing + 1;
+                }
             }
             else
             {
-                directBytes.TryGetValue(parent, out long current);
-                try
-                {
-                    directBytes[parent] = checked(current + entry.Length);
-                }
+                try { parent.TotalBytes = checked(parent.TotalBytes + entry.Length); }
                 catch (OverflowException)
                 {
-                    var state = scanned[parent];
-                    scanned[parent] = (false, Math.Max(1, state.Missing), state.Depth);
+                    parent.Complete = false;
+                    parent.Missing = Math.Max(1, parent.Missing);
+                    parent.TotalBytes = 0;
                 }
             }
         }
 
-        var states = new Dictionary<string, FolderState>(StringComparer.OrdinalIgnoreCase);
-        int processed = 0;
-        foreach ((string path, (bool complete, int missing, int depth)) in scanned
-                     .OrderByDescending(pair => pair.Value.Depth))
+        // Process folders deepest-first (BFS scan order reversed) and fold each total into its parent.
+        for (int id = folders.Count - 1; id > 0; id--)
         {
-            if ((++processed & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
-            long total = directBytes.TryGetValue(path, out long direct) ? direct : 0;
-            bool isComplete = complete;
-            int missingCount = missing;
-            if (childDirectories.TryGetValue(path, out List<IndexedEntry>? dirs))
+            if ((id & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+            DirectoryIndexSnapshot.FolderNode node = folders[id];
+            DirectoryIndexSnapshot.FolderNode parent = folders[node.Parent];
+            try { parent.TotalBytes = checked(parent.TotalBytes + node.TotalBytes); }
+            catch (OverflowException)
             {
-                foreach (IndexedEntry child in dirs)
-                {
-                    if (!states.TryGetValue(child.FullPath, out FolderState childState))
-                    {
-                        // A traversable child folder was not enumerated: incomplete.
-                        isComplete = false;
-                        missingCount++;
-                        total = 0;
-                        continue;
-                    }
-                    try
-                    {
-                        total = checked(total + childState.Bytes);
-                    }
-                    catch (OverflowException)
-                    {
-                        isComplete = false;
-                        missingCount = Math.Max(1, missingCount);
-                        total = 0;
-                    }
-                    if (!childState.Complete) isComplete = false;
-                    missingCount += childState.Missing;
-                }
+                parent.Complete = false;
+                parent.Missing = Math.Max(1, parent.Missing);
+                parent.TotalBytes = 0;
             }
-            states[path] = new FolderState(total, isComplete, missingCount, depth);
+            if (!node.Complete) parent.Complete = false;
+            long missing = (long)parent.Missing + node.Missing;
+            parent.Missing = missing > int.MaxValue ? int.MaxValue : (int)missing;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var totals = new Dictionary<string, DirectoryIndexSnapshot.FolderTotal>(StringComparer.OrdinalIgnoreCase);
-        int built = 0;
-        foreach ((string path, FolderState state) in states)
-        {
-            if ((++built & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
-            totals[path] = new DirectoryIndexSnapshot.FolderTotal(state.Bytes, state.Complete);
-        }
-        var indexedFolders = new HashSet<string>(scanned.Keys, StringComparer.OrdinalIgnoreCase);
-        FolderState rootState = states.TryGetValue(root, out FolderState value) ? value : new FolderState(0, false, 1, 0);
-        long fileCount = data.Entries.LongCount(entry => !entry.IsDirectory);
-        long directoryCount = scanned.Count;
-        return new DirectoryIndexSnapshot(root, data.Entries, data.EntriesByPath, totals, indexedFolders,
-            fileCount, directoryCount, rootState.Missing, rootState.Complete);
+        DirectoryIndexSnapshot.FolderNode rootNode = folders[0];
+        return new DirectoryIndexSnapshot(normalizedRoot, data.Entries, folderIds, folders.ToArray(),
+            fileCount, folders.Count, rootNode.Missing, rootNode.Complete);
     }
 }

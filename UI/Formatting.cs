@@ -3,13 +3,14 @@ namespace NKExplorer.UI;
 /// <summary>Display formatting shared by the list, the tiles and the status bar.</summary>
 internal static class Formatting
 {
+    private static readonly string[] SizeUnits = ["B", "KB", "MB", "GB", "TB", "PB"];
+
     public static string Size(long bytes)
     {
-        string[] units = ["B", "KB", "MB", "GB", "TB", "PB"];
         double value = bytes;
         int unit = 0;
-        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
-        return unit == 0 ? $"{bytes:N0} {units[unit]}" : $"{value:N1} {units[unit]}";
+        while (value >= 1024 && unit < SizeUnits.Length - 1) { value /= 1024; unit++; }
+        return unit == 0 ? $"{bytes:N0} {SizeUnits[unit]}" : $"{value:N1} {SizeUnits[unit]}";
     }
 
     public static string Duration(TimeSpan length)

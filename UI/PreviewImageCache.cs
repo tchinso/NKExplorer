@@ -13,6 +13,9 @@ namespace NKExplorer.UI;
 /// </summary>
 internal sealed class PreviewImageCache : IDisposable
 {
+    /// <summary>Benchmarks disable real shell extraction while keeping the cache and conversion logic intact.</summary>
+    internal static bool ShellRequestsDisabledForTests { get; set; }
+
     public const double ListIconSize = 20;
     public const double TileIconSize = 112;
 
@@ -31,12 +34,15 @@ internal sealed class PreviewImageCache : IDisposable
     private readonly Queue<string> failedOrder = new();
     private readonly HashSet<string> pendingImages = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> pendingMetadata = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, EntryPreview> deferred = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> deferred = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> deferredOrder = new();
+    private readonly Dictionary<string, List<EntryPreview>> imageWaiters = new(StringComparer.OrdinalIgnoreCase);
     private readonly int listPixels;
     private readonly int tilePixels;
     private CancellationTokenSource cancellation = new();
     private DispatcherTimer? deferredTimer;
     private int generation;
+    private int imageGeneration;
     private bool tileView;
     private bool disposed;
 
@@ -57,6 +63,9 @@ internal sealed class PreviewImageCache : IDisposable
     /// <summary>The decoded-image storage this view resolves icons through.</summary>
     internal PreviewBitmapStore Store => imageStore;
 
+    /// <summary>Test seam replacing shell extraction; the real ThumbnailProvider is used when null.</summary>
+    internal Func<FileEntry, int, bool, CancellationToken, Task<ThumbnailPixels?>>? PixelExtractorOverride { get; set; }
+
     internal bool UsesThumbnails
     {
         get => tileView;
@@ -64,12 +73,20 @@ internal sealed class PreviewImageCache : IDisposable
         {
             if (tileView == value) return;
             tileView = value;
+            // Responses from the previous icon size are rejected; metadata and
+            // the shared decoded-image store are unaffected.
+            imageGeneration++;
+            pendingImages.Clear();
+            deferred.Clear();
+            deferredOrder.Clear();
+            imageWaiters.Clear();
+            StopDeferredTimer();
         }
     }
 
     internal void RequestIcon(EntryPreview preview)
     {
-        if (disposed) return;
+        if (disposed || ShellRequestsDisabledForTests) return;
         FileEntry entry = preview.Entry;
         string key = ImageKey(entry);
         if (imageStore.TryGet(key, out Bitmap? cached) && cached is not null)
@@ -77,42 +94,70 @@ internal sealed class PreviewImageCache : IDisposable
             preview.ApplyIcon(cached);
             return;
         }
-        if (failedImages.Contains(key) || pendingImages.Contains(key)) return;
+        if (failedImages.Contains(key)) return;
+        AddImageWaiter(key, preview);
+        if (pendingImages.Contains(key) || deferred.Contains(key)) return;
         if (pendingImages.Count >= MaximumPending)
         {
-            deferred[key] = preview;
+            deferred.Add(key);
+            deferredOrder.Enqueue(key);
             StartDeferredTimer();
             return;
         }
 
         pendingImages.Add(key);
-        _ = LoadImageAsync(preview, entry, key, generation, cancellation.Token);
+        _ = LoadImageAsync(preview, entry, key, imageGeneration, cancellation.Token);
     }
 
-    internal void RequestMetadata(EntryPreview preview)
+    /// <summary>Requests metadata for a row; returns false when it must retry later.</summary>
+    internal bool RequestMetadata(EntryPreview preview)
     {
-        if (disposed) return;
+        if (disposed || ShellRequestsDisabledForTests) return false;
         string key = MetadataKey(preview.Entry);
         if (metadata.TryGetValue(key, out MediaMetadata? cached))
         {
             preview.ApplyMetadata(cached);
-            return;
+            return true;
         }
-        if (pendingMetadata.Contains(key) || pendingMetadata.Count >= MaximumPending || !MediaMetadataReader.IsSupported(preview.Entry.FullPath)) return;
+        if (!MediaMetadataReader.IsSupported(preview.Entry.FullPath)) return false;
+        Task<MediaMetadata?>? running;
+        lock (metadataRequests) metadataRequests.TryGetValue(key, out running);
+        if (running is not null)
+        {
+            _ = AttachMetadataAsync(preview, key, running, generation);
+            return true;
+        }
+        if (pendingMetadata.Count >= MaximumPending) return false;
         pendingMetadata.Add(key);
         _ = LoadMetadataAsync(preview, preview.Entry, key, generation, cancellation.Token);
+        return true;
+    }
+
+    private async Task AttachMetadataAsync(EntryPreview preview, string key, Task<MediaMetadata?> request, int requestGeneration)
+    {
+        try
+        {
+            MediaMetadata? result = await request.ConfigureAwait(true);
+            if (disposed || requestGeneration != generation) return;
+            preview.ApplyMetadata(result);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or ExternalException or InvalidOperationException) { }
     }
 
     /// <summary>Drops every cached image, for example after navigating to another folder.</summary>
     internal void Reset()
     {
         generation++;
+        imageGeneration++;
         cancellation.Cancel();
         cancellation.Dispose();
         cancellation = new CancellationTokenSource();
         pendingImages.Clear();
         pendingMetadata.Clear();
         deferred.Clear();
+        deferredOrder.Clear();
+        imageWaiters.Clear();
         failedImages.Clear();
         failedOrder.Clear();
         metadata.Clear();
@@ -123,52 +168,63 @@ internal sealed class PreviewImageCache : IDisposable
 
     private async Task LoadImageAsync(EntryPreview preview, FileEntry entry, string key, int requestGeneration, CancellationToken token)
     {
-        System.Drawing.Bitmap? source = null;
+        ThumbnailPixels? pixels = null;
         try
         {
             bool wantsThumbnail = tileView && !entry.IsDirectory && ThumbnailProvider.IsSupported(entry.FullPath);
-            source = wantsThumbnail
-                ? await thumbnails.GetAsync(entry.FullPath, tilePixels, token).ConfigureAwait(true)
-                : await thumbnails.GetIconAsync(entry.FullPath, listPixels, token).ConfigureAwait(true);
-            if (source is null && wantsThumbnail)
-                source = await thumbnails.GetIconAsync(entry.FullPath, tilePixels, token).ConfigureAwait(true);
+            if (PixelExtractorOverride is { } extractor)
+            {
+                pixels = await extractor(entry, wantsThumbnail ? tilePixels : listPixels, wantsThumbnail, token).ConfigureAwait(true);
+            }
+            else
+            {
+                pixels = await thumbnails.GetPixelsAsync(entry.FullPath, wantsThumbnail ? tilePixels : listPixels,
+                    wantsThumbnail, token).ConfigureAwait(true);
+                if (pixels is null && wantsThumbnail)
+                    pixels = await thumbnails.GetPixelsAsync(entry.FullPath, tilePixels, thumbnail: false, token).ConfigureAwait(true);
+            }
 
-            if (disposed || requestGeneration != generation || token.IsCancellationRequested) return;
-            if (source is null)
+            if (disposed || requestGeneration != imageGeneration || token.IsCancellationRequested) return;
+            if (pixels is null)
             {
                 RememberFailure(key);
+                PublishImage(key, requestGeneration, null);
                 return;
             }
 
             Bitmap converted;
             try
             {
-                converted = ImageConversion.ToAvalonia(source);
+                converted = ImageConversion.ToAvalonia(pixels);
             }
             catch (Exception error) when (error is ArgumentException or NotSupportedException or IOException or ExternalException or InvalidOperationException)
             {
                 RememberFailure(key);
+                PublishImage(key, requestGeneration, null);
                 return;
             }
 
-            if (disposed || requestGeneration != generation || token.IsCancellationRequested)
+            if (disposed || requestGeneration != imageGeneration || token.IsCancellationRequested)
             {
                 converted.Dispose();
                 return;
             }
 
             imageStore.Add(key, converted);
-            preview.ApplyIcon(converted);
+            PublishImage(key, requestGeneration, converted);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or ExternalException or InvalidOperationException)
         {
-            if (!disposed && requestGeneration == generation) RememberFailure(key);
+            if (!disposed && requestGeneration == imageGeneration)
+            {
+                RememberFailure(key);
+                PublishImage(key, requestGeneration, null);
+            }
         }
         finally
         {
-            source?.Dispose();
-            if (!disposed && requestGeneration == generation)
+            if (!disposed && requestGeneration == imageGeneration)
             {
                 pendingImages.Remove(key);
                 DrainDeferred();
@@ -291,17 +347,56 @@ internal sealed class PreviewImageCache : IDisposable
     private static MediaSortKey ToSortKey(MediaMetadata? value) =>
         value is null ? default : new MediaSortKey(value.Width, value.Height, value.Duration?.Ticks);
 
+    private void AddImageWaiter(string key, EntryPreview preview)
+    {
+        if (!imageWaiters.TryGetValue(key, out List<EntryPreview>? waiters))
+            imageWaiters[key] = waiters = [];
+        if (!waiters.Contains(preview)) waiters.Add(preview);
+    }
+
+    /// <summary>Publishes one decoded bitmap to every row that requested the same key.</summary>
+    private void PublishImage(string key, int requestGeneration, Bitmap? bitmap)
+    {
+        if (disposed || requestGeneration != imageGeneration) return;
+        if (!imageWaiters.Remove(key, out List<EntryPreview>? waiters)) return;
+        if (bitmap is null) return;
+        foreach (EntryPreview waiter in waiters) waiter.ApplyIcon(bitmap);
+    }
+
+    /// <summary>Pops deferred keys in FIFO order without copying the deferred map per completion.</summary>
     private void DrainDeferred()
     {
-        if (deferred.Count == 0) return;
-        foreach ((string key, EntryPreview preview) in deferred.ToArray())
+        if (deferred.Count == 0)
         {
-            if (pendingImages.Count >= MaximumPending) break;
-            deferred.Remove(key);
-            if (pendingImages.Add(key))
-                _ = LoadImageAsync(preview, preview.Entry, key, generation, cancellation.Token);
+            StopDeferredTimer();
+            return;
+        }
+        while (pendingImages.Count < MaximumPending && deferredOrder.Count > 0)
+        {
+            string key = deferredOrder.Dequeue();
+            if (!deferred.Remove(key)) continue;
+            if (imageStore.TryGet(key, out Bitmap? cached) && cached is not null)
+            {
+                if (imageWaiters.Remove(key, out List<EntryPreview>? sameKey)) ApplyToWaiters(sameKey, cached);
+                continue;
+            }
+            if (failedImages.Contains(key))
+            {
+                imageWaiters.Remove(key, out _);
+                continue;
+            }
+            if (!imageWaiters.TryGetValue(key, out List<EntryPreview>? waiters) || waiters.Count == 0) continue;
+            if (!pendingImages.Add(key)) continue;
+            EntryPreview first = waiters[0];
+            _ = LoadImageAsync(first, first.Entry, key, imageGeneration, cancellation.Token);
         }
         if (deferred.Count == 0) StopDeferredTimer();
+    }
+
+    private static void ApplyToWaiters(List<EntryPreview>? waiters, Bitmap bitmap)
+    {
+        if (waiters is null) return;
+        foreach (EntryPreview waiter in waiters) waiter.ApplyIcon(bitmap);
     }
 
     private void StartDeferredTimer()
@@ -353,5 +448,7 @@ internal sealed class PreviewImageCache : IDisposable
         pendingImages.Clear();
         pendingMetadata.Clear();
         deferred.Clear();
+        deferredOrder.Clear();
+        imageWaiters.Clear();
     }
 }

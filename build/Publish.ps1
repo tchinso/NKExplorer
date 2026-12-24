@@ -5,9 +5,8 @@
 .DESCRIPTION
     The standalone is one self-contained single-file executable. The installer is
     built from a second, folder-based self-contained publish of the same project
-    and version, so the scheduled administrator task runs protected runtime files
-    in Program Files instead of extracting native libraries to a user-writable
-    temporary folder.
+    and version; that folder deployment installs all runtime files beside the
+    executable instead of extracting native libraries to a temporary folder.
 
     The repository's local .NET 10 SDK and Inno Setup 6 are preferred and the tools
     on PATH are used as a fallback. Every external command is checked; a failed

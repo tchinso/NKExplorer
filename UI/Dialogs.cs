@@ -38,6 +38,7 @@ internal static class Dialogs
         var dialog = new Window
         {
             Title = title,
+            Icon = owner.Icon,
             Width = 470,
             SizeToContent = SizeToContent.Height,
             MinHeight = 150,
@@ -90,6 +91,7 @@ internal static class Dialogs
         var dialog = new Window
         {
             Title = title,
+            Icon = owner.Icon,
             Width = 460,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,

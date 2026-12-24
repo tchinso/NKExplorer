@@ -49,11 +49,17 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Creates a window over an explicit settings store, for tests.</summary>
     internal MainWindow(string? initialPath, SettingsStore? settingsStore)
+        : this(initialPath, settingsStore, null)
+    {
+    }
+
+    /// <summary>Creates a window using settings already loaded by the startup path, avoiding a second read.</summary>
+    internal MainWindow(string? initialPath, SettingsStore? settingsStore, UserSettings? preloadedSettings)
     {
         this.initialPath = initialPath;
         this.settingsStore = settingsStore ?? new SettingsStore();
         InitializeComponent();
-        settings = this.settingsStore.Load();
+        settings = preloadedSettings ?? this.settingsStore.Load();
         AppearanceResources.Apply(this, settings);
         AppearanceResources.ApplyAreaBackgrounds(this, settings);
         imageStore = new PreviewBitmapStore(settings.PreviewCacheSizeMB);
@@ -249,18 +255,24 @@ public sealed partial class MainWindow : Window
         workspace.ActivePane.FocusList();
     }
 
-    /// <summary>Loads pending panes in order, leaving the active pane last and never letting one failure block the others.</summary>
+    /// <summary>
+    /// Starts the active visible pane first, then loads the remaining visible
+    /// panes concurrently; each pane owns its error state and pending load is
+    /// shared so duplicate starts are joined rather than re-issued.
+    /// </summary>
     private static async Task LoadWorkspacePanesAsync(ExplorerWorkspace workspace)
     {
         ExplorerTab active = workspace.ActivePane;
-        foreach (ExplorerTab pane in workspace.Panes.ToArray())
+        Task activeTask = StartPaneLoad(active);
+        Task[] others = workspace.Panes.Where(pane => !ReferenceEquals(pane, active))
+            .Select(StartPaneLoad).ToArray();
+        await Task.WhenAll(others.Append(activeTask));
+
+        static async Task StartPaneLoad(ExplorerTab pane)
         {
-            if (ReferenceEquals(pane, active)) continue;
             try { await pane.LoadPendingAsync(); }
             catch (Exception) { /* each pane owns its error state */ }
         }
-        try { await active.LoadPendingAsync(); }
-        catch (Exception) { /* the pane displays its own navigation error */ }
     }
 
     internal async Task SetSplitCountAsync(int count)
@@ -368,7 +380,6 @@ public sealed partial class MainWindow : Window
         settings.UseTileView = enabled;
         foreach (ExplorerTab tab in AllPanes.ToArray()) tab.SetTileView(enabled);
         UpdateViewToggle();
-        foreach (ExplorerTab tab in AllPanes.ToArray()) tab.Preview.RefreshIcons();
         UpdateControls();
         SaveSettings();
     }

@@ -6,33 +6,38 @@ using NKExplorer.Media;
 namespace NKExplorer.UI;
 
 /// <summary>
-/// One displayed row or tile. Icons, resolution and duration are requested the
-/// first time a container reads them, so only visible items are loaded.
+/// One displayed row or tile. Display strings, the category icon and shell
+/// metadata are computed the first time a container reads them; only previews
+/// that are actually materialized allocate those values.
 /// </summary>
 internal sealed class EntryPreview : INotifyPropertyChanged
 {
     private readonly PreviewImageCache cache;
-    private readonly Geometry geometry;
-    private readonly IBrush brush;
+    private readonly long? folderSize;
+    private Geometry? geometry;
+    private IBrush? brush;
     // The cache owns the decoded bitmap; a row keeps only a weak reference so a
     // recycled row cannot keep every visited image alive past the cache limit.
     private WeakReference<IImage>? image;
     private bool isSelected;
     private bool isRecentFolder;
+    private string? typeText;
+    private string? sizeText;
+    private string? modifiedText;
     private string resolution = string.Empty;
     private string duration = string.Empty;
     private int iconRequested;
     private int metadataRequested;
 
-    internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null)
+    internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null,
+        int generation = 0, int index = -1, bool recentFolder = false)
     {
         Entry = entry;
         this.cache = cache;
-        (geometry, brush) = EntryIcons.For(entry.IsDirectory, entry.Extension);
-        TypeText = Formatting.TypeName(entry);
-        SizeText = entry.IsDirectory
-            ? folderSize is { } total ? Formatting.Size(total) : string.Empty
-            : Formatting.Size(entry.Length);
+        this.folderSize = folderSize;
+        Generation = generation;
+        Index = index;
+        isRecentFolder = recentFolder;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -40,11 +45,15 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     public FileEntry Entry { get; }
     public string Name => Entry.Name;
     public string FullPath => Entry.FullPath;
-    public string TypeText { get; }
-    public string SizeText { get; }
-    public string ModifiedText => Entry.LastWriteTime.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
-    public Geometry IconGeometry => geometry;
-    public IBrush IconBrush => brush;
+    internal int Generation { get; }
+    internal int Index { get; }
+    public string TypeText => typeText ??= Formatting.TypeName(Entry);
+    public string SizeText => sizeText ??= Entry.IsDirectory
+        ? folderSize is { } total ? Formatting.Size(total) : string.Empty
+        : Formatting.Size(Entry.Length);
+    public string ModifiedText => modifiedText ??= Entry.LastWriteTime.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+    public Geometry IconGeometry => geometry ??= EntryIcons.For(Entry.IsDirectory, Entry.Extension).Geometry;
+    public IBrush IconBrush => brush ??= EntryIcons.For(Entry.IsDirectory, Entry.Extension).Brush;
 
     /// <summary>The shell icon or thumbnail; null while the category icon is shown.</summary>
     public IImage? Icon
@@ -52,10 +61,11 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         get
         {
             if (TryGetIcon(out IImage? live)) return live;
-            if (Volatile.Read(ref iconRequested) != 0)
+            // Only a previously loaded bitmap whose weak reference was collected
+            // may be requested again; an in-flight request must not be restarted
+            // on every property read.
+            if (image is not null)
             {
-                // The cached bitmap may have been evicted and collected after this
-                // row requested it. Drop the stale reference and request it again.
                 image = null;
                 Volatile.Write(ref iconRequested, 0);
             }
@@ -88,8 +98,10 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     {
         get
         {
-            string[] parts = { Entry.IsDirectory ? SizeText : string.Empty, Resolution, Duration };
-            return string.Join(" · ", parts.Where(part => part.Length > 0));
+            string size = Entry.IsDirectory ? SizeText : string.Empty;
+            if (size.Length == 0) return Resolution.Length == 0 ? Duration : Duration.Length == 0 ? Resolution : Resolution + " · " + Duration;
+            if (Resolution.Length == 0) return Duration.Length == 0 ? size : size + " · " + Duration;
+            return Duration.Length == 0 ? size + " · " + Resolution : size + " · " + Resolution + " · " + Duration;
         }
     }
 
@@ -165,7 +177,9 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     {
         if (Interlocked.Exchange(ref metadataRequested, 1) != 0) return;
         if (Entry.IsDirectory || !MediaMetadataReader.IsSupported(Entry.FullPath)) return;
-        cache.RequestMetadata(this);
+        // The cache rejects a request when its wait queue is full; allow a later
+        // property read to retry instead of leaving the row permanently pending.
+        if (!cache.RequestMetadata(this)) Volatile.Write(ref metadataRequested, 0);
     }
 
     private void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));

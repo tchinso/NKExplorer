@@ -52,9 +52,8 @@ internal static class Program
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Administrator elevation decision", AdministratorLaunchTests.TestElevationDecision),
-                ("Administrator desktop shortcut", AdministratorLaunchTests.TestAdministratorShortcut),
-                ("Administrator task definition rules", AdministratorTaskTests.TestTaskDefinitionRules),
-                ("Administrator internal commands", AdministratorTaskTests.TestAdministratorCommands),
+                ("Retired admin commands, settings and menu", AdministratorLaunchTests.TestRetiredCommandsAndSettingsMenu),
+                ("Listing sort boundaries, pooling and index search", ListingPerformanceTests.TestSortingAndIndexBoundaries),
                 ("Split workspace drop policy and layouts", SplitViewTests.TestDropPolicy),
                 ("Windows Shell copy, move and rename", TestShellFileOperations),
                 ("Windows Shell long-path copy capability", TestLongPathShellCopy),
@@ -1692,7 +1691,8 @@ internal static class Program
                             restoredWindow.RecentItems[0] == ExplorerTab.NormalizePath(favoriteDirectory),
                             "The window-scoped recent list was persisted or shared with another window.");
                         await PathAndClickTests.RunClickBehaviorTests(sandbox);
-                        await AdministratorLaunchTests.RunShortcutDialogTest(sandbox);
+                        await AdministratorLaunchTests.RunSettingsGeneralTest(sandbox);
+                        await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);
                         await SplitViewTests.RunSplitViewUiTests(sandbox);
                     }

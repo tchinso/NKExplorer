@@ -1,15 +1,16 @@
 ; NKExplorer installer script for Inno Setup 6.
-; SourceDir is supplied by build/Publish.ps1 and points at a folder-based,
-; self-contained publish. Setup always runs elevated, installs only to the
-; admin-protected Program Files\NKExplorer folder, and optionally registers the
-; per-user elevated Task Scheduler task and the desktop shortcut created by Setup.
+; Setup requests administrator rights at launch (PrivilegesRequired=admin), then
+; asks whether to install for all users (Program Files) or only the current user
+; (%LOCALAPPDATA%\Programs). The current-user choice re-launches this same Setup
+; under the original, non-elevated token with a private marker and installs only
+; through that child process; the elevated parent changes nothing on disk.
 
 #define MyAppName "NKExplorer"
 #define MyAppPublisher "NyanKatSoft"
 #define MyAppExeName "NKExplorer.exe"
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.1.0"
 #endif
 
 #ifndef SourceDir
@@ -23,21 +24,28 @@ AppVersion={#AppVersion}
 AppVerName={#MyAppName} {#AppVersion}
 AppPublisher={#MyAppPublisher}
 VersionInfoVersion={#AppVersion}
-DefaultDirName={autopf}\NKExplorer
+DefaultDirName={code:GetDefaultDirName}
 UsePreviousAppDir=no
 DisableDirPage=yes
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
+UsePreviousPrivileges=no
+#ifdef NoUninstall
+Uninstallable=no
+#else
+Uninstallable=IsUninstallable
+CreateUninstallRegKey=ShouldCreateUninstallRegKey
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 OutputBaseFilename=NKExplorer-Setup
-#ifdef NoUninstall
-Uninstallable=no
-#else
+SetupIconFile=..\Assets\NKExplorer.ico
+#ifndef NoUninstall
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 #endif
@@ -47,28 +55,46 @@ AllowNoIcons=yes
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 바로 가기:"; Flags: unchecked
-#ifndef NoIcons
-Name: "admintask"; Description: "관리자 실행 작업 등록 및 바탕 화면 바로가기 만들기"; GroupDescription: "관리자 실행:"; Flags: unchecked
-#endif
+Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; GroupDescription: "추가 바로 가기:"; Flags: unchecked; Check: ShouldInstallHere
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion; Check: ShouldInstallHere
 
 [Registry]
-Root: HKLM64; Subkey: "Software\NyanKatSoft\NKExplorer"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletevalue
-Root: HKLM64; Subkey: "Software\NyanKatSoft\NKExplorer\Tasks"; Flags: uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\NyanKatSoft\NKExplorer"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletevalue; Check: ShouldInstallHere
 
 #ifndef NoIcons
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Check: ShouldInstallHere
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Check: ShouldInstallHere
 #endif
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 실행"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 실행"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: ShouldInstallHere
 
 [Code]
+var
+  DelegateToOriginalUser: Boolean;
+  DelegatedChild: Boolean;
+  DelegateExecuted: Boolean;
+  DelegateExitCode: Integer;
+  ChildValidationFailed: Boolean;
+
+function ShouldInstallHere: Boolean;
+begin
+  Result := not DelegateToOriginalUser;
+end;
+
+function IsUninstallable: Boolean;
+begin
+  Result := not DelegateToOriginalUser;
+end;
+
+function ShouldCreateUninstallRegKey: Boolean;
+begin
+  Result := not DelegateToOriginalUser;
+end;
+
 function GetFileAttributesW(lpFileName: string): Cardinal;
 external 'GetFileAttributesW@kernel32.dll stdcall';
 
@@ -92,8 +118,8 @@ begin
   Result := Lowercase(TrimTrailingSlash(Path));
 end;
 
-{ Refuse an existing target whose ACL grants Users, Everyone or Authenticated
-  Users write access. icacls output is read from a temporary file. }
+{ Refuse an existing all-users target whose ACL grants Users, Everyone or
+  Authenticated Users write access. icacls output is read from a temporary file. }
 function HasUnsafeWriteAcl(Path: string): Boolean;
 var
   TempFile: string;
@@ -124,11 +150,23 @@ begin
     if (Pos('users:', Line) > 0) or (Pos('everyone:', Line) > 0) or (Pos('authenticated users:', Line) > 0) then
     begin
       if (Pos('(f)', Line) > 0) or (Pos('(m)', Line) > 0) or (Pos('(w)', Line) > 0) or
-         (Pos('(f,', Line) > 0) or (Pos('(m,', Line) > 0) or (Pos('(w,', Line) > 0) or
-         (Pos('(d,', Line) > 0) or (Pos('(gw', Line) > 0) then
+         (Pos('(f,', Line) > 0) or (Pos('(m,', Line) > 0) or (Pos('(w,', Line) > 0) then
         Result := True;
     end;
   end;
+end;
+
+function ExpectedInstallPath: string;
+begin
+  if DelegateToOriginalUser then
+    Result := ExpandConstant('{tmp}\NKExplorer-delegate')
+  else
+    Result := ExpandConstant('{autopf}\NKExplorer');
+end;
+
+function GetDefaultDirName(Param: String): String;
+begin
+  Result := ExpectedInstallPath;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -139,66 +177,137 @@ begin
   Result := '';
   NeedsRestart := False;
   Target := NormalizePath(ExpandConstant('{app}'));
-  Expected := NormalizePath(ExpandConstant('{autopf}\NKExplorer'));
+  Expected := NormalizePath(ExpectedInstallPath);
   if Target <> Expected then
   begin
-    Result := 'NKExplorer는 ' + ExpandConstant('{autopf}\NKExplorer') +
-      ' 에만 설치할 수 있습니다. 다른 설치 폴더는 지원하지 않습니다.';
+    Result := 'NKExplorer는 지정된 설치 경로에만 설치할 수 있습니다: ' + ExpectedInstallPath;
     Exit;
   end;
-  if IsReparsePoint(ExpandConstant('{app}')) or HasUnsafeWriteAcl(ExpandConstant('{app}')) then
+  if IsReparsePoint(ExpandConstant('{app}')) then
   begin
-    Result := '설치 폴더에 재분석 지점이나 일반 사용자 쓰기 권한이 있어 안전하게 설치할 수 없습니다.';
+    Result := '설치 대상이 재분석 지점(심볼릭 링크/정션)이어서 안전하게 설치할 수 없습니다.';
     Exit;
   end;
+  if IsAdminInstallMode and (not DelegateToOriginalUser) and HasUnsafeWriteAcl(ExpandConstant('{app}')) then
+  begin
+    Result := '전체 사용자 설치 폴더에 일반 사용자 쓰기 권한이 있어 안전하게 설치할 수 없습니다.';
+    Exit;
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := DelegateToOriginalUser;
+end;
+
+function IsInternalUserInstall: Boolean;
+begin
+  Result := CompareText(ExpandConstant('{param:NKUSERINSTALL|}'), '1') = 0;
+end;
+
+function InitializeSetup: Boolean;
+var
+  Choice: Integer;
+  Labels: TArrayOfString;
+begin
+  Result := False;
+  DelegateToOriginalUser := False;
+  DelegateExecuted := False;
+  DelegateExitCode := 0;
+  ChildValidationFailed := False;
+  DelegatedChild := IsInternalUserInstall;
+
+  if DelegatedChild then
+  begin
+    { The delegated child is always started by the elevated parent with the
+      original, non-elevated token. Direct /CURRENTUSER invocations without the
+      private marker never reach this branch and are rejected below. }
+    if IsAdmin then
+    begin
+      ChildValidationFailed := True;
+      MsgBox('현재 사용자 설치는 관리자 권한 없이 원래 사용자 계정으로 실행해야 합니다.' + #13#10 +
+        'Setup을 일반 권한으로 다시 실행한 뒤 선택해 주세요.', mbError, MB_OK);
+      Exit;
+    end;
+    if IsAdminInstallMode then
+    begin
+      ChildValidationFailed := True;
+      MsgBox('현재 사용자 설치가 관리자 설치 모드로 시작되었습니다. Setup을 일반 권한으로 다시 실행해 주세요.', mbError, MB_OK);
+      Exit;
+    end;
+    Result := True;
+    Exit;
+  end;
+
+  if not IsAdmin then
+  begin
+    MsgBox('NKExplorer Setup은 관리자 권한이 필요합니다.' + #13#10 +
+      'Setup을 다시 실행하여 Windows 권한 요청을 승인해 주세요.', mbError, MB_OK);
+    Exit;
+  end;
+  if not IsAdminInstallMode then
+  begin
+    MsgBox('NKExplorer Setup이 관리자 설치 모드로 시작되지 않았습니다.' + #13#10 +
+      'Setup을 다시 실행하여 Windows 권한 요청을 승인해 주세요.', mbError, MB_OK);
+    Exit;
+  end;
+
+  if WizardSilent then
+  begin
+    { Unattended installs keep the previous all-users behaviour. }
+    Result := True;
+    Exit;
+  end;
+
+  SetArrayLength(Labels, 3);
+  Labels[0] := '모든 사용자를 대상으로 설치';
+  Labels[1] := '현재 사용자만 설치';
+  Labels[2] := '취소';
+  Choice := TaskDialogMsgBox('NKExplorer 설치 범위', '설치 범위를 선택해 주세요.',
+    mbInformation, MB_YESNOCANCEL, Labels, IDYES);
+  if Choice = IDYES then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if Choice = IDNO then
+  begin
+    DelegateToOriginalUser := True;
+    Result := True;
+    Exit;
+  end;
+  Result := False;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
 begin
-  if CurStep = ssPostInstall then
+  if (CurStep = ssPostInstall) and DelegateToOriginalUser and (not DelegateExecuted) then
   begin
-#ifndef NoIcons
-    if WizardIsTaskSelected('admintask') then
+    DelegateExecuted := True;
+    if not ExecAsOriginalUser(ExpandConstant('{srcexe}'), '/CURRENTUSER /NKUSERINSTALL=1', '',
+        SW_SHOWNORMAL, ewWaitUntilTerminated, DelegateExitCode) then
     begin
-      if (not Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--nk-register-admin-task',
-          ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-      begin
-        if ResultCode = 7 then
-          MsgBox('NKExplorer 관리자 작업을 등록하지 않았습니다.' + #13#10 +
-            '다른 관리자 계정으로 설치했거나 대화형 세션이 아니어서 현재 로그인 사용자의 작업을 만들 수 없습니다. 일반 설치는 완료되었습니다.',
-            mbError, MB_OK)
-        else if ResultCode = 5 then
-          MsgBox('같은 이름의 다른 예약 작업이 있어 NKExplorer 관리자 작업을 등록하지 않았습니다. 일반 설치는 완료되었습니다.',
-            mbError, MB_OK)
-        else
-          MsgBox('NKExplorer 관리자 작업을 등록하지 못했습니다(코드 ' + IntToStr(ResultCode) + '). 일반 설치는 완료되었습니다.',
-            mbError, MB_OK);
-      end
+      DelegateExitCode := -1;
+      MsgBox('현재 사용자 설치를 시작할 수 없습니다.' + #13#10 +
+        'Setup을 일반 권한으로 다시 실행한 뒤 현재 사용자만 설치를 선택해 주세요.', mbError, MB_OK);
+    end
+    else if DelegateExitCode <> 0 then
+    begin
+      if DelegateExitCode = 5 then
+        MsgBox('현재 사용자 설치는 Setup을 일반 권한으로 다시 실행한 뒤 선택해야 합니다.' + #13#10 +
+          '관리자 권한으로 직접 실행한 Setup에서는 현재 사용자 프로필에 설치하지 않았습니다.', mbError, MB_OK)
       else
-      begin
-        if (not ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExeName}'), '--nk-create-admin-shortcut',
-            ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-          MsgBox('관리자 실행 작업은 등록되었지만 바탕 화면 바로가기를 만들지 못했습니다.' + #13#10 +
-            'NKExplorer 설정의 관리자 바로가기 만들기에서 다시 만들 수 있습니다.', mbError, MB_OK);
-      end;
+        MsgBox('현재 사용자 설치가 완료되지 않았습니다. 종료 코드: ' + IntToStr(DelegateExitCode), mbError, MB_OK);
     end;
-#endif
   end;
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
+function GetCustomSetupExitCode: Integer;
 begin
-  if CurUninstallStep = usUninstall then
-  begin
-    { Remove only this product's verified task and the current user's verified
-      shortcut. User settings and recent history are never touched. }
-    Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--nk-unregister-admin-tasks',
-      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if ResultCode <> 0 then
-      Log('NKExplorer administrator task cleanup returned code ' + IntToStr(ResultCode));
-  end;
+  if ChildValidationFailed then
+    Result := 5
+  else if DelegateToOriginalUser and ((not DelegateExecuted) or (DelegateExitCode <> 0)) then
+    Result := DelegateExitCode
+  else
+    Result := 0;
 end;

@@ -22,7 +22,7 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop && !SkipMainWindow)
         {
             string? initialPath = desktop.Args?.FirstOrDefault(argument => argument.Length > 0 && !argument.StartsWith('-'));
-            desktop.MainWindow = new MainWindow(initialPath);
+            desktop.MainWindow = new MainWindow(initialPath, Program.StartupSettingsStore, Program.StartupSettings);
         }
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime classic)
         {

@@ -18,16 +18,31 @@ internal sealed class ExplorerTab : IDisposable
     private CancellationTokenSource? viewCancellation;
     private FileSystemWatcher? watcher;
     private List<FileEntry> allEntries = [];
-    private List<EntryPreview> visibleEntries = [];
+    private IReadOnlyList<EntryPreview> visibleEntries = Array.Empty<EntryPreview>();
     private int historyIndex = -1;
     private int viewVersion;
+    private int contentGeneration;
+    private int sourceVersion;
     private int watcherVersion;
+    private int refreshQueued;
     private int sortColumn;
     private bool descending;
     private bool showHidden;
     private bool tileView;
     private bool collectingMetadata;
     private bool closing;
+    private Task? pendingLoadTask;
+
+    // Sorted base for the current source/hidden/sort/index state, plus the most
+    // recent name-filtered view so narrowing a search stays in sorted order.
+    private List<FileEntry>? sortedBase;
+    private int baseSourceVersion = -1;
+    private bool baseHidden;
+    private int baseSortColumn = -1;
+    private bool baseDescending;
+    private List<FileEntry>? previousFiltered;
+    private List<FileEntry>? previousBase;
+    private string previousFilter = string.Empty;
 
     public ExplorerTab(bool showHiddenFiles, Action<Action> post, double renderScale = 1,
         DirectoryIndexCache? indexCache = null, Func<string, bool>? isRecentFolder = null,
@@ -60,6 +75,8 @@ internal sealed class ExplorerTab : IDisposable
 
     public ExplorerView Preview { get; }
     public PreviewImageCache Cache => cache;
+    /// <summary>Number of preview objects materialized for the current view (diagnostics and tests).</summary>
+    internal int MaterializedPreviewCount => visibleEntries is PreviewEntryList lazy ? lazy.CreatedCount : visibleEntries.Count;
     public event Action<ExplorerTab>? StateChanged;
     /// <summary>Raised once when a navigation commits a different folder.</summary>
     public event Action<ExplorerTab, string>? LocationChanged;
@@ -122,12 +139,26 @@ internal sealed class ExplorerTab : IDisposable
 
     public void SetPendingPath(string path) => PendingPath = path;
 
-    public async Task LoadPendingAsync()
+    /// <summary>Loads a pending path once; concurrent callers share the identical in-flight task.</summary>
+    public Task LoadPendingAsync()
     {
-        if (PendingPath is not { } path) return;
+        if (pendingLoadTask is { } running) return running;
+        if (PendingPath is not { } path) return Task.CompletedTask;
         PendingPath = null;
-        await NavigateAsync(path);
-        if (CurrentPath is null && Error is not null) PendingPath = path;
+        return pendingLoadTask = LoadPendingCoreAsync(path);
+    }
+
+    private async Task LoadPendingCoreAsync(string path)
+    {
+        try
+        {
+            await NavigateAsync(path);
+            if (CurrentPath is null && Error is not null) PendingPath = path;
+        }
+        finally
+        {
+            pendingLoadTask = null;
+        }
     }
 
     public async Task SetFilterAsync(string filter)
@@ -172,11 +203,17 @@ internal sealed class ExplorerTab : IDisposable
     /// <summary>Asks mounted rows to load fresh icons, for example after showing hidden items.</summary>
     public void RefreshIcons() => Preview.RefreshIcons();
 
-    /// <summary>Reapplies the recent-folder highlight to existing previews only.</summary>
+    /// <summary>Reapplies the recent-folder highlight to already materialized previews only.</summary>
     public void RefreshRecentHighlights()
     {
         if (isRecentFolder is null) return;
-        foreach (EntryPreview preview in Preview.AllEntries)
+        if (visibleEntries is PreviewEntryList lazy)
+        {
+            foreach (EntryPreview preview in lazy.CreatedPreviews)
+                preview.IsRecentFolder = preview.Entry.IsDirectory && isRecentFolder(preview.Entry.FullPath);
+            return;
+        }
+        foreach (EntryPreview preview in visibleEntries)
             preview.IsRecentFolder = preview.Entry.IsDirectory && isRecentFolder(preview.Entry.FullPath);
     }
 
@@ -222,6 +259,11 @@ internal sealed class ExplorerTab : IDisposable
             if (cancellation.IsCancellationRequested || closing) return;
             bool changedLocation = !string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase);
             allEntries = entries;
+            sourceVersion++;
+            sortedBase = null;
+            previousFiltered = null;
+            previousBase = null;
+            previousFilter = string.Empty;
             CurrentPath = path;
             Preview.BackgroundPath = path;
             if (kind == NavigationKind.New && (historyIndex < 0 || !string.Equals(history[historyIndex], path, StringComparison.OrdinalIgnoreCase)))
@@ -260,88 +302,186 @@ internal sealed class ExplorerTab : IDisposable
         viewCancellation = cancellation;
         CancellationToken token = cancellation.Token;
         int version = ++viewVersion;
-        // A newer view supersedes any media collection the previous one started.
         if (collectingMetadata)
         {
             collectingMetadata = false;
             StateChanged?.Invoke(this);
         }
 
-        List<FileEntry> snapshot = allEntries;
-        bool mediaSort = sortColumn is 4 or 5;
-        var query = new DirectoryQuery
-        {
-            Filter = Filter.Trim(),
-            ShowHidden = showHidden,
-            SortBy = SortColumnOf(sortColumn),
-            Descending = descending
-        };
+        List<FileEntry> source = allEntries;
+        string? currentPath = CurrentPath;
+        string filter = Filter.Trim();
+        bool hidden = showHidden;
+        int column = sortColumn;
+        bool sortDescending = descending;
         try
         {
-            List<FileEntry> filtered;
-            if (query.Filter.Length == 0)
-                filtered = await listing.FilterAsync(snapshot, query, token);
-            else if (CurrentPath is { } currentPath && indexCache?.FindForUse(currentPath) is { } indexed &&
-                indexed.IsIndexedFolder(currentPath))
+            DirectoryIndexCache.FolderSizeLookup lookup = indexCache is not null && currentPath is not null
+                ? indexCache.CaptureFolderSizeLookup(currentPath) : DirectoryIndexCache.FolderSizeLookup.Empty;
+            DirectoryIndexSnapshot? indexSnapshot = lookup.Current;
+            bool recursiveSearch = filter.Length > 0 && currentPath is not null && indexSnapshot is not null &&
+                indexSnapshot.IsIndexedFolder(currentPath);
+            List<FileEntry> result;
+            List<FileEntry>? resultBase = null;
+            string? resultPreviousFilter = null;
+            bool partialMediaSearch = false;
+
+            if (recursiveSearch)
             {
-                // A completed index for this folder (or an ancestor) makes the
-                // search recursive, but only below the folder the tab shows.
-                filtered = await Task.Run(
-                    () => indexed.Search(currentPath, query.Filter, query.ShowHidden, token),
-                    token);
+                List<FileEntry> matches = await Task.Run(() => indexSnapshot!.Search(currentPath!, filter, hidden, token), token);
+                if (IsStale(version, source, currentPath, token)) return;
+                result = await SortSearchResultsAsync(matches, column, sortDescending, lookup, version, token);
+                if (IsStale(version, source, currentPath, token)) return;
             }
             else
-                filtered = await listing.FilterAsync(snapshot, query, token);
-
-            // Capture folder totals once for this view; the comparer must not
-            // consult the mutable cache during List.Sort.
-            Dictionary<string, long>? folderSizes = null;
-            if (indexCache is not null)
             {
-                folderSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-                foreach (FileEntry entry in filtered)
+                List<FileEntry>? baseList = IsBaseValid(source, hidden, column, sortDescending) ? sortedBase : null;
+                if (baseList is null && (column is 4 or 5) && filter.Length > 0)
                 {
-                    if (!entry.IsDirectory) continue;
-                    if (indexCache.GetFolderSize(entry.FullPath) is { } size)
-                        folderSizes[entry.FullPath] = size;
+                    // With no full media snapshot yet, collect shell metadata only
+                    // for the matching entries; the partial result is never cached
+                    // as the full-folder sorted base.
+                    List<FileEntry> matches = await listing.FilterAsync(source,
+                        new DirectoryQuery { Filter = filter, ShowHidden = hidden }, token);
+                    if (IsStale(version, source, currentPath, token)) return;
+                    result = await SortSearchResultsAsync(matches, column, sortDescending, lookup, version, token);
+                    if (IsStale(version, source, currentPath, token)) return;
+                    partialMediaSearch = true;
+                }
+                else
+                {
+                    if (baseList is null)
+                    {
+                        baseList = await BuildSortedBaseAsync(source, hidden, column, sortDescending, lookup, version, token);
+                        if (baseList is null || IsStale(version, source, currentPath, token)) return;
+                        sortedBase = baseList;
+                        baseSourceVersion = sourceVersion;
+                        baseHidden = hidden;
+                        baseSortColumn = column;
+                        baseDescending = sortDescending;
+                        previousFiltered = null;
+                        previousBase = null;
+                        previousFilter = string.Empty;
+                    }
+                    if (filter.Length == 0)
+                    {
+                        result = baseList;
+                        resultPreviousFilter = string.Empty;
+                    }
+                    else if (previousFiltered is not null && ReferenceEquals(previousBase, baseList) &&
+                        filter.Length >= previousFilter.Length && filter.Contains(previousFilter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // The new query only narrows the previous one; the base order is already sorted.
+                        result = await listing.FilterAsync(previousFiltered,
+                            new DirectoryQuery { Filter = filter, ShowHidden = true }, token);
+                        resultBase = baseList;
+                        resultPreviousFilter = filter;
+                    }
+                    else
+                    {
+                        result = await listing.FilterAsync(baseList,
+                            new DirectoryQuery { Filter = filter, ShowHidden = true }, token);
+                        resultBase = baseList;
+                        resultPreviousFilter = filter;
+                    }
+                    if (IsStale(version, source, currentPath, token)) return;
                 }
             }
-            Func<string, long?>? folderSize = folderSizes is null
-                ? null
-                : path => folderSizes.TryGetValue(path, out long size) ? size : null;
-            IReadOnlyDictionary<string, MediaSortKey>? mediaKeys = null;
-            if (mediaSort && filtered.Count > 0)
-            {
-                UpdateCollectingMetadata(version, true);
-                try
-                {
-                    mediaKeys = await cache.ReadSortKeysAsync(filtered, token);
-                }
-                finally { UpdateCollectingMetadata(version, false); }
-            }
-            if (folderSize is not null || mediaKeys is not null)
-            {
-                query = query with
-                {
-                    SortContext = new DirectorySortContext { FolderSize = folderSize, MediaKeys = mediaKeys }
-                };
-            }
 
-            List<FileEntry> result = await listing.SortAsync(filtered, query, token);
-            if (closing || version != viewVersion || cancellation.IsCancellationRequested) return;
             Preview.CaptureSelection();
-            visibleEntries = result.Select(entry => new EntryPreview(entry, cache,
-                entry.IsDirectory && folderSizes is not null &&
-                folderSizes.TryGetValue(entry.FullPath, out long total) ? total : null)
-            {
-                IsRecentFolder = entry.IsDirectory && isRecentFolder?.Invoke(entry.FullPath) == true
-            }).ToList();
+            contentGeneration++;
+            int generation = contentGeneration;
+            Func<string, long?>? folderSize = lookup.HasSnapshots ? lookup.GetTotalSize : null;
+            visibleEntries = new PreviewEntryList(result, cache, folderSize, isRecentFolder, generation);
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
-            Preview.ApplySortIndicator(sortColumn, descending);
+            Preview.ApplySortIndicator(column, sortDescending);
+            if (!recursiveSearch && !partialMediaSearch)
+            {
+                previousFiltered = result;
+                previousBase = resultBase;
+                previousFilter = resultPreviousFilter ?? string.Empty;
+            }
+            else
+            {
+                previousFiltered = null;
+                previousBase = null;
+                previousFilter = string.Empty;
+            }
             StateChanged?.Invoke(this);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
+    private bool IsStale(int version, List<FileEntry> source, string? currentPath, CancellationToken token) =>
+        closing || version != viewVersion || token.IsCancellationRequested || !ReferenceEquals(allEntries, source) ||
+        !string.Equals(CurrentPath, currentPath, StringComparison.OrdinalIgnoreCase);
+
+    private bool IsBaseValid(List<FileEntry> source, bool hidden, int column, bool descending) =>
+        sortedBase is not null && baseSourceVersion == sourceVersion && baseHidden == hidden &&
+        baseSortColumn == column && baseDescending == descending;
+
+    private async Task<List<FileEntry>?> BuildSortedBaseAsync(List<FileEntry> source, bool hidden, int column,
+        bool descending, DirectoryIndexCache.FolderSizeLookup lookup, int version, CancellationToken token)
+    {
+        DirectorySortColumn sortBy = SortColumnOf(column);
+        DirectorySortContext? context = null;
+        List<FileEntry>? mediaSource = null;
+        if (column == 4 || column == 5)
+        {
+            mediaSource = await listing.FilterAsync(source, new DirectoryQuery { Filter = "", ShowHidden = hidden }, token);
+            if (closing || version != viewVersion || token.IsCancellationRequested) return null;
+            UpdateCollectingMetadata(version, true);
+            IReadOnlyDictionary<string, MediaSortKey> mediaKeys;
+            try
+            {
+                mediaKeys = await cache.ReadSortKeysAsync(mediaSource, token);
+            }
+            finally { UpdateCollectingMetadata(version, false); }
+            if (closing || version != viewVersion || token.IsCancellationRequested) return null;
+            context = new DirectorySortContext { MediaKeys = mediaKeys };
+        }
+        else if (column == 3 && lookup.HasSnapshots)
+        {
+            context = new DirectorySortContext { FolderSize = lookup.GetTotalSize };
+        }
+
+        if (mediaSource is not null)
+        {
+            var sortQuery = new DirectoryQuery
+            {
+                ShowHidden = hidden, SortBy = sortBy, Descending = descending, SortContext = context
+            };
+            return await listing.SortAsync(mediaSource, sortQuery, token);
+        }
+        return await listing.FilterAndSortAsync(source, new DirectoryQuery
+        {
+            Filter = string.Empty, ShowHidden = hidden, SortBy = sortBy, Descending = descending, SortContext = context
+        }, token);
+    }
+
+    private async Task<List<FileEntry>> SortSearchResultsAsync(List<FileEntry> matches, int column, bool descending,
+        DirectoryIndexCache.FolderSizeLookup lookup, int version, CancellationToken token)
+    {
+        if (matches.Count == 0) return matches;
+        DirectorySortColumn sortBy = SortColumnOf(column);
+        DirectorySortContext? context = null;
+        if (column is 4 or 5)
+        {
+            UpdateCollectingMetadata(version, true);
+            IReadOnlyDictionary<string, MediaSortKey> mediaKeys;
+            try { mediaKeys = await cache.ReadSortKeysAsync(matches, token); }
+            finally { UpdateCollectingMetadata(version, false); }
+            context = new DirectorySortContext { MediaKeys = mediaKeys };
+        }
+        else if (column == 3 && lookup.HasSnapshots)
+        {
+            context = new DirectorySortContext { FolderSize = lookup.GetTotalSize };
+        }
+        return await listing.SortAsync(matches, new DirectoryQuery
+        {
+            ShowHidden = true, SortBy = sortBy, Descending = descending, SortContext = context
+        }, token);
     }
 
     private static DirectorySortColumn SortColumnOf(int column) => column switch
@@ -365,6 +505,10 @@ internal sealed class ExplorerTab : IDisposable
     private void OnIndexSnapshotsChanged() => post(() =>
     {
         if (closing || IsDisposed) return;
+        sortedBase = null;
+        previousFiltered = null;
+        previousBase = null;
+        previousFilter = string.Empty;
         _ = ApplyViewAsync();
     });
 
@@ -406,12 +550,18 @@ internal sealed class ExplorerTab : IDisposable
         });
     }
 
-    private void QueueRefresh() => post(() =>
+    /// <summary>Coalesces bursts of watcher events into one UI post and one trailing refresh timer.</summary>
+    private void QueueRefresh()
     {
-        if (closing || IsDisposed) return;
-        refreshTimer.Stop();
-        refreshTimer.Start();
-    });
+        if (Interlocked.Exchange(ref refreshQueued, 1) != 0) return;
+        post(() =>
+        {
+            Volatile.Write(ref refreshQueued, 0);
+            if (closing || IsDisposed) return;
+            refreshTimer.Stop();
+            refreshTimer.Start();
+        });
+    }
 
     public void Dispose()
     {

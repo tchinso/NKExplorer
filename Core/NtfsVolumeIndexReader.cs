@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace NKExplorer.Core;
@@ -32,12 +33,16 @@ internal interface INtfsVolumeProvider
 internal sealed class NtfsVolumeSession : INtfsVolumeSession
 {
     private readonly SafeFileHandle volume;
+    private readonly byte[] layoutInput = new byte[NtfsVolumeNative.LayoutInputBytes];
+    private readonly GCHandle layoutInputHandle;
+    private bool disposed;
 
     private NtfsVolumeSession(SafeFileHandle volume, NtfsVolumeInfo info, VolumeAccessInfo access)
     {
         this.volume = volume;
         Info = info;
         Access = access;
+        layoutInputHandle = GCHandle.Alloc(layoutInput, GCHandleType.Pinned);
     }
 
     public NtfsVolumeInfo Info { get; }
@@ -108,7 +113,13 @@ internal sealed class NtfsVolumeSession : INtfsVolumeSession
         }
     }
 
-    public void Dispose() => volume.Dispose();
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        if (layoutInputHandle.IsAllocated) layoutInputHandle.Free();
+        volume.Dispose();
+    }
 
     public bool TryEnumerateUsn(ref ulong startFileReference, byte[] buffer, out int returned, out int error)
     {
@@ -120,40 +131,35 @@ internal sealed class NtfsVolumeSession : INtfsVolumeSession
         };
         returned = 0;
         error = 0;
-        byte[] pinned = new byte[buffer.Length];
-        bool ok = NtfsVolumeNative.TryReadUsnBatch(volume, ref input, pinned, out returned, out error);
+        // DeviceIoControl writes directly into the caller's buffer; no temporary copy.
+        bool ok = NtfsVolumeNative.TryReadUsnBatch(volume, ref input, buffer, out returned, out error);
         if (!ok) return false;
         if (returned < 8 || returned > buffer.Length)
         {
             error = NtfsVolumeNative.ErrorInvalidParameter;
             return false;
         }
-        Array.Copy(pinned, buffer, returned);
         return true;
     }
 
     public bool TryEnumerateLayout(bool restart, byte[] buffer, out int returned, out int error)
     {
-        IntPtr input = System.Runtime.InteropServices.Marshal.AllocHGlobal(NtfsVolumeNative.LayoutInputBytes);
-        IntPtr output = System.Runtime.InteropServices.Marshal.AllocHGlobal(buffer.Length);
+        returned = 0;
+        error = 0;
+        GCHandle output = GCHandle.Alloc(buffer, GCHandleType.Pinned);
         try
         {
-            bool ok = NtfsVolumeNative.TryReadLayoutBatch(volume, restart, input, output, buffer.Length,
-                out returned, out error);
+            bool ok = NtfsVolumeNative.TryReadLayoutBatch(volume, restart, layoutInputHandle.AddrOfPinnedObject(),
+                output.AddrOfPinnedObject(), buffer.Length, out returned, out error);
             if (!ok) return false;
             if (returned < 0 || returned > buffer.Length)
             {
                 error = NtfsVolumeNative.ErrorInvalidParameter;
                 return false;
             }
-            if (returned > 0) System.Runtime.InteropServices.Marshal.Copy(output, buffer, 0, returned);
             return true;
         }
-        finally
-        {
-            System.Runtime.InteropServices.Marshal.FreeHGlobal(input);
-            System.Runtime.InteropServices.Marshal.FreeHGlobal(output);
-        }
+        finally { output.Free(); }
     }
 
     public bool TryCheckDirectoryAccess(string path, out int error)
@@ -171,8 +177,10 @@ internal sealed class NtfsVolumeSession : INtfsVolumeSession
 /// candidate snapshot. It switches only when the pure strategy projects a real
 /// cost advantage; otherwise it leaves the ordinary enumerator running.
 /// </summary>
-internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
+internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider, IDisposable
 {
+    private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
+
     private const int BufferBytes = 1024 * 1024;
     private const int MaximumBatchesPerPass = 4;
     private const double ProbeTimeBudgetMilliseconds = 100;
@@ -195,6 +203,8 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
         this.session = session;
         this.clock = clock;
     }
+
+    public void Dispose() => session.Dispose();
 
     public IndexedScan? TryBuild(string root, in IndexMeasurement ordinary, IReadOnlyList<string> knownAccessibleDirectories,
         long availableHeadroomBytes, long retainedOrdinaryBytes, IProgress<IndexProgress>? progress,
@@ -219,8 +229,6 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
         cancellationToken.ThrowIfCancellationRequested();
         var layout = new LayoutEnumerator(session, cancellationToken, clock);
         if (!layout.TryRunSample(budget)) return null;
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!layout.TryComplete()) return null;
         cancellationToken.ThrowIfCancellationRequested();
 
         // Access-check sample over already-known, accessible target directories.
@@ -266,6 +274,8 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
             targetDirectories, targetDirectoriesPerMs, snapshotEntriesPerMs, estimatedEntries);
         if (!IndexStrategy.ShouldUseVolume(ordinary, cost, out _, out _)) return null;
 
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!layout.TryComplete()) return null;
         cancellationToken.ThrowIfCancellationRequested();
         if (!usn.TryComplete()) return null;
         cancellationToken.ThrowIfCancellationRequested();
@@ -340,6 +350,7 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
 
         // Pass 2: names grouped by their full parent reference, primary and non-DOS only.
         var namesByParent = new Dictionary<ulong, List<(LayoutFileEntry File, string Name)>>();
+        var nameKeysByParent = new Dictionary<ulong, HashSet<(ulong File, string Name)>>();
         foreach (LayoutFileEntry file in layout.Files.Values)
         {
             foreach (LayoutName name in file.Names)
@@ -348,12 +359,14 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
                 // their own names even when they carry no PRIMARY flag.
                 if (name.Dos && !name.Primary) continue;
                 if (name.Name.Length == 0 || name.Name is "." or "..") return null;
-                if (name.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+                if (name.Name.IndexOfAny(InvalidFileNameChars) >= 0) return null;
                 if (!namesByParent.TryGetValue(name.ParentFileReferenceNumber, out var list))
                     namesByParent[name.ParentFileReferenceNumber] = list = [];
-                // Coalesce duplicate representations of the same path.
-                if (!list.Any(existing => existing.File == file &&
-                        string.Equals(existing.Name, name.Name, StringComparison.OrdinalIgnoreCase)))
+                if (!nameKeysByParent.TryGetValue(name.ParentFileReferenceNumber, out var keys))
+                    nameKeysByParent[name.ParentFileReferenceNumber] = keys = new HashSet<(ulong File, string Name)>(new NameKeyComparer());
+                // Coalesce duplicate representations of the same path; hash lookup
+                // replaces the previous linear scan for hard-link heavy trees.
+                if (keys.Add((file.FileReferenceNumber, name.Name)))
                     list.Add((file, name.Name));
             }
         }
@@ -444,7 +457,8 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
                     {
                         files++;
                         bytes += file.DataEndOfFile;
-                        progress?.Report(new IndexProgress(files, directories, bytes));
+                        if ((addedEntries & 1023) == 0)
+                            progress?.Report(new IndexProgress(files, directories, bytes));
                     }
 
                     if (++sinceMemoryCheck >= 4096)
@@ -477,10 +491,20 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
             if (directory == rootReference || blocked.Contains(directory)) continue;
             if (!reachable.Contains(directory)) return null;
             if (!paths.TryGetValue(directory, out string? path)) return null;
-            if (!scan.EntriesByPath.TryGetValue(path, out IndexedEntry? entry)) return null;
-            if (!scan.ScannedDirectories.Contains(entry)) return null;
+            if (!scan.EntriesByPath.ContainsKey(path)) return null;
+            if (!scannedReferences.Contains(directory)) return null;
         }
+        progress?.Report(new IndexProgress(files, directories, bytes));
         return scan;
+    }
+
+    private sealed class NameKeyComparer : IEqualityComparer<(ulong File, string Name)>
+    {
+        public bool Equals((ulong File, string Name) left, (ulong File, string Name) right) =>
+            left.File == right.File && string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((ulong File, string Name) value) =>
+            HashCode.Combine(value.File, StringComparer.OrdinalIgnoreCase.GetHashCode(value.Name));
     }
 
     private static void MarkSubtreeBlocked(ulong blockedRoot, Dictionary<ulong, List<ulong>> children,
@@ -517,6 +541,7 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
         private readonly CancellationToken cancellationToken;
         private readonly IIndexClock clock;
         private readonly List<UsnRecordV2> records = [];
+        private readonly byte[] buffer = new byte[BufferBytes];
         private ulong nextStart;
         private bool finished;
         private double recordsPerMillisecond;
@@ -533,7 +558,6 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
 
         internal bool TryRunSample(ProbeBudget budget)
         {
-            byte[] buffer = new byte[BufferBytes];
             double start = clock.ElapsedMilliseconds;
             long observed = 0;
             for (int batches = 0; batches < MaximumBatchesPerPass && !budget.PassExhausted(batches); batches++)
@@ -554,7 +578,6 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
 
         internal bool TryComplete()
         {
-            byte[] buffer = new byte[BufferBytes];
             while (!finished)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -593,6 +616,7 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
         private readonly INtfsVolumeSession session;
         private readonly CancellationToken cancellationToken;
         private readonly IIndexClock clock;
+        private readonly byte[] buffer = new byte[BufferBytes];
         private bool restart = true;
         private bool finished;
         private double recordsPerMillisecond;
@@ -610,7 +634,6 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
 
         internal bool TryRunSample(ProbeBudget budget)
         {
-            byte[] buffer = new byte[BufferBytes];
             double start = clock.ElapsedMilliseconds;
             long observed = 0;
             for (int batches = 0; batches < MaximumBatchesPerPass && !budget.PassExhausted(batches); batches++)
@@ -658,7 +681,6 @@ internal sealed class NtfsVolumeIndexReader : INtfsVolumeProvider
 
         internal bool TryComplete()
         {
-            byte[] buffer = new byte[BufferBytes];
             while (!finished)
             {
                 cancellationToken.ThrowIfCancellationRequested();

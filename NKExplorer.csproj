@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\NKExplorer.ico</ApplicationIcon>
     <AssemblyName>NKExplorer</AssemblyName>
     <RootNamespace>NKExplorer</RootNamespace>
     <Product>NKExplorer</Product>
@@ -24,7 +25,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <AvaloniaResource Include="Assets\NKExplorer.png" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="NKExplorer.SmokeTests" />
+    <InternalsVisibleTo Include="NKExplorer.Benchmarks" />
     <!-- The Avalonia UI must not silently inherit WinForms or GDI+ type names. -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />

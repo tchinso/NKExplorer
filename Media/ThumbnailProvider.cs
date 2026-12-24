@@ -39,8 +39,23 @@ public sealed class ThumbnailProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!IsSupported(path) || size is <= 0 or > MaximumSize) return null;
+        ThumbnailPixels? pixels = await RunBoundedAsync(
+            () => ExtractPixels(path, size, NativeMethods.ThumbnailOnly, cancellationToken), cancellationToken).ConfigureAwait(false);
+        return pixels is null ? null : ToBitmap(pixels);
+    }
 
-        return await RunBoundedAsync(() => Extract(path, size, NativeMethods.ThumbnailOnly, cancellationToken), cancellationToken)
+    /// <summary>
+    /// Extracts top-down BGRA pixels for direct Avalonia bitmap creation. The
+    /// caller owns the returned array; no GDI+ bitmap or PNG encoding occurs.
+    /// </summary>
+    internal async Task<ThumbnailPixels?> GetPixelsAsync(string path, int size, bool thumbnail,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(path) || size is <= 0 or > MaximumSize) return null;
+        if (thumbnail && !IsSupported(path)) return null;
+        return await RunBoundedAsync(() => ExtractPixels(path, size,
+            thumbnail ? NativeMethods.ThumbnailOnly : NativeMethods.IconOnly, cancellationToken), cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -53,15 +68,15 @@ public sealed class ThumbnailProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(path) || size is <= 0 or > MaximumSize) return null;
-
-        return await RunBoundedAsync(() => Extract(path, size, NativeMethods.IconOnly, cancellationToken), cancellationToken)
-            .ConfigureAwait(false);
+        ThumbnailPixels? pixels = await RunBoundedAsync(
+            () => ExtractPixels(path, size, NativeMethods.IconOnly, cancellationToken), cancellationToken).ConfigureAwait(false);
+        return pixels is null ? null : ToBitmap(pixels);
     }
 
-    private static async Task<Bitmap?> RunBoundedAsync(Func<Bitmap?> extract, CancellationToken cancellationToken)
+    private static async Task<T?> RunBoundedAsync<T>(Func<T?> extract, CancellationToken cancellationToken) where T : class
     {
         await ExtractionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
-        Task<Bitmap?> work;
+        Task<T?> work;
         try
         {
             // Do not pass the token to Task.Run: once a slot is acquired the
@@ -82,11 +97,14 @@ public sealed class ThumbnailProvider
         {
             // Cancellation stops waiting immediately, but a shell extension
             // may still be running. Dispose a late result with no UI owner.
-            _ = work.ContinueWith(static task =>
+            if (typeof(IDisposable).IsAssignableFrom(typeof(T)))
             {
-                if (task.Status == TaskStatus.RanToCompletion) task.Result?.Dispose();
-                else _ = task.Exception;
-            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                _ = work.ContinueWith(static task =>
+                {
+                    if (task.Status == TaskStatus.RanToCompletion) (task.Result as IDisposable)?.Dispose();
+                    else _ = task.Exception;
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
             throw;
         }
         finally
@@ -97,7 +115,7 @@ public sealed class ThumbnailProvider
         }
     }
 
-    private static Bitmap? Extract(string path, int size, uint flags, CancellationToken cancellationToken)
+    private static ThumbnailPixels? ExtractPixels(string path, int size, uint flags, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int initialized = NativeMethods.CoInitializeEx(IntPtr.Zero, 0); // COINIT_MULTITHREADED
@@ -116,13 +134,12 @@ public sealed class ThumbnailProvider
             if (result < 0 || bitmapHandle == IntPtr.Zero) return null;
 
             cancellationToken.ThrowIfCancellationRequested();
-            Bitmap? bitmap = CopyBitmap(bitmapHandle);
+            ThumbnailPixels? pixels = CopyBitmapPixels(bitmapHandle);
             if (cancellationToken.IsCancellationRequested)
             {
-                bitmap?.Dispose();
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            return bitmap;
+            return pixels;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is ExternalException or IOException or
@@ -141,7 +158,7 @@ public sealed class ThumbnailProvider
 
     // Image.FromHbitmap drops the alpha channel. Copy a top-down BGRA DIB
     // instead so transparent image thumbnails keep their transparency.
-    private static Bitmap? CopyBitmap(IntPtr bitmapHandle)
+    internal static ThumbnailPixels? CopyBitmapPixels(IntPtr bitmapHandle)
     {
         if (NativeMethods.GetObject(bitmapHandle, Marshal.SizeOf<NativeMethods.NativeBitmap>(), out var source) == 0 ||
             source.Width <= 0 || source.Height <= 0 || source.Width > MaximumSize * 2 || source.Height > MaximumSize * 2)
@@ -169,6 +186,13 @@ public sealed class ThumbnailProvider
         }
         finally { NativeMethods.ReleaseDC(IntPtr.Zero, deviceContext); }
 
+        AnalyzeAndFixAlpha(pixels, source.BitsPerPixel, out bool premultiplied);
+        return new ThumbnailPixels(pixels, source.Width, source.Height, premultiplied);
+    }
+
+    /// <summary>Classifies alpha once per pixel and repairs legacy RGB-only alpha bytes.</summary>
+    internal static void AnalyzeAndFixAlpha(byte[] pixels, int bitsPerPixel, out bool premultiplied)
+    {
         bool hasAlpha = false;
         bool hasColor = false;
         bool straightAlpha = false;
@@ -183,21 +207,28 @@ public sealed class ThumbnailProvider
         }
         // Legacy RGB-only HBITMAPs often leave the unused alpha bytes at zero.
         // A completely zero image is kept transparent rather than fabricated.
-        if (!hasAlpha && (hasColor || source.BitsPerPixel < 32))
+        if (!hasAlpha && (hasColor || bitsPerPixel < 32))
+        {
             for (int index = 3; index < pixels.Length; index += 4) pixels[index] = 255;
+        }
+        premultiplied = !straightAlpha;
+    }
 
-        PixelFormat format = straightAlpha ? PixelFormat.Format32bppArgb : PixelFormat.Format32bppPArgb;
-        var result = new Bitmap(source.Width, source.Height, format);
+    private static Bitmap? ToBitmap(ThumbnailPixels pixels)
+    {
+        PixelFormat format = pixels.Premultiplied ? PixelFormat.Format32bppPArgb : PixelFormat.Format32bppArgb;
+        int rowBytes = checked(pixels.Width * 4);
+        var result = new Bitmap(pixels.Width, pixels.Height, format);
         try
         {
-            BitmapData locked = result.LockBits(new Rectangle(0, 0, source.Width, source.Height), ImageLockMode.WriteOnly, format);
+            BitmapData locked = result.LockBits(new Rectangle(0, 0, pixels.Width, pixels.Height), ImageLockMode.WriteOnly, format);
             try
             {
                 if (locked.Stride == rowBytes)
-                    Marshal.Copy(pixels, 0, locked.Scan0, pixels.Length);
+                    Marshal.Copy(pixels.Pixels, 0, locked.Scan0, pixels.Pixels.Length);
                 else
-                    for (int y = 0; y < source.Height; y++)
-                        Marshal.Copy(pixels, y * rowBytes, IntPtr.Add(locked.Scan0, y * locked.Stride), rowBytes);
+                    for (int y = 0; y < pixels.Height; y++)
+                        Marshal.Copy(pixels.Pixels, y * rowBytes, IntPtr.Add(locked.Scan0, y * locked.Stride), rowBytes);
             }
             finally { result.UnlockBits(locked); }
             return result;

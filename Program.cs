@@ -9,21 +9,10 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        // Setup maintenance, shortcut creation and task launch run before any
-        // settings file is read or any Avalonia window exists.
-        if (TryHandleAdministratorCommand(args, out int commandExit))
+        // Retired --nk-* helpers must never fall through to a normal window.
+        if (IsUnsupportedInternalCommand(args))
         {
-            Environment.ExitCode = commandExit;
-            return;
-        }
-        if (AdministratorCommand.IsScheduledAdmin(args))
-        {
-            if (!AdministratorCommand.CanRunScheduledAdmin(args, out int scheduledExit))
-            {
-                Environment.ExitCode = scheduledExit;
-                return;
-            }
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime([]);
+            Environment.ExitCode = 2;
             return;
         }
 
@@ -32,9 +21,13 @@ internal static class Program
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(startup.Arguments);
     }
 
-    /// <summary>Handles an exact internal command; returns false for normal launches.</summary>
-    internal static bool TryHandleAdministratorCommand(string[] args, out int exitCode) =>
-        AdministratorCommand.TryHandle(args, out exitCode);
+    /// <summary>True for retired internal arguments; only the elevation child marker is still accepted.</summary>
+    internal static bool IsUnsupportedInternalCommand(string[] args) =>
+        args.Length > 0 && args[0].StartsWith("--nk-", StringComparison.Ordinal) &&
+        !string.Equals(args[0], AdministratorLaunch.ElevationMarker, StringComparison.Ordinal);
+
+    internal static SettingsStore? StartupSettingsStore { get; private set; }
+    internal static UserSettings? StartupSettings { get; private set; }
 
     /// <summary>
     /// Reads the persisted preference before any window exists so "always run as
@@ -43,9 +36,15 @@ internal static class Program
     internal static StartupDecision PrepareStartup(string[] args)
     {
         bool alwaysRunAsAdministrator;
+        StartupSettingsStore = null;
+        StartupSettings = null;
         try
         {
-            alwaysRunAsAdministrator = new SettingsStore().Load().AlwaysRunAsAdministrator;
+            var store = new SettingsStore();
+            UserSettings loaded = store.Load();
+            StartupSettingsStore = store;
+            StartupSettings = loaded;
+            alwaysRunAsAdministrator = loaded.AlwaysRunAsAdministrator;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {

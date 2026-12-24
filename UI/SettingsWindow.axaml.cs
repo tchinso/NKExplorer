@@ -5,7 +5,6 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using NKExplorer.Configuration;
-using NKExplorer.Shell;
 
 namespace NKExplorer.UI;
 
@@ -15,21 +14,16 @@ public partial class SettingsWindow : Window
     private const string SystemFontLabel = "시스템 기본값";
     private readonly List<ColorRow> colorRows = [];
     private readonly UserSettings source;
-    private readonly IAdministratorShortcutService shortcutService;
-    private bool shortcutBusy;
 
     public SettingsWindow() : this(new UserSettings()) { }
 
-    internal SettingsWindow(UserSettings settings, IAdministratorShortcutService? shortcutService = null)
+    internal SettingsWindow(UserSettings settings)
     {
         source = settings;
-        this.shortcutService = shortcutService ?? DesktopAdministratorShortcut.CreateDefault();
         InitializeComponent();
         PopulateFonts();
         BuildColorRows();
         LoadFields(settings);
-        SetShortcutButtonsEnabled(false);
-        Opened += async (_, _) => await RefreshShortcutStatusAsync();
     }
 
     /// <summary>The confirmed preferences, or null when the dialog was cancelled.</summary>
@@ -180,70 +174,6 @@ public partial class SettingsWindow : Window
 
     private void OnDefaults(object? sender, RoutedEventArgs e) =>
         LoadFields(new UserSettings());
-
-    private async void OnCreateShortcut(object? sender, RoutedEventArgs e)
-    {
-        if (shortcutBusy) return;
-        await RunShortcutActionAsync(shortcutService.Create);
-    }
-
-    private async void OnRemoveShortcut(object? sender, RoutedEventArgs e)
-    {
-        if (shortcutBusy) return;
-        await RunShortcutActionAsync(shortcutService.Remove);
-    }
-
-    private async Task RunShortcutActionAsync(Func<AdministratorShortcutResult> action)
-    {
-        shortcutBusy = true;
-        SetShortcutButtonsEnabled(false);
-        string? message;
-        try
-        {
-            AdministratorShortcutResult result = await Task.Run(action);
-            message = result.Message;
-        }
-        catch (Exception exception)
-        {
-            message = "바로가기 작업을 완료하지 못했습니다: " + exception.Message;
-        }
-        shortcutBusy = false;
-        await RefreshShortcutStatusAsync(message);
-    }
-
-    /// <summary>Queries the task and shortcut state off the UI thread and enables only valid actions.</summary>
-    private async Task RefreshShortcutStatusAsync(string? message = null)
-    {
-        if (shortcutBusy)
-        {
-            if (!string.IsNullOrEmpty(message)) ShortcutStatusText.Text = message;
-            return;
-        }
-        shortcutBusy = true;
-        SetShortcutButtonsEnabled(false);
-        try
-        {
-            if (!string.IsNullOrEmpty(message)) ShortcutStatusText.Text = message;
-            AdministratorShortcutStatus status = await Task.Run(shortcutService.GetStatus);
-            if (string.IsNullOrEmpty(message)) ShortcutStatusText.Text = status.Message;
-            CreateShortcutButton.IsEnabled = status.State is AdministratorShortcutState.Missing or AdministratorShortcutState.Outdated;
-            RemoveShortcutButton.IsEnabled = status.State is AdministratorShortcutState.Current or AdministratorShortcutState.Outdated;
-        }
-        catch (Exception exception)
-        {
-            if (string.IsNullOrEmpty(message)) ShortcutStatusText.Text = "바로가기 상태를 확인하지 못했습니다: " + exception.Message;
-        }
-        finally
-        {
-            shortcutBusy = false;
-        }
-    }
-
-    private void SetShortcutButtonsEnabled(bool enabled)
-    {
-        CreateShortcutButton.IsEnabled = enabled;
-        RemoveShortcutButton.IsEnabled = enabled;
-    }
 
     private void OnOk(object? sender, RoutedEventArgs e)
     {

@@ -2,6 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="NKExplorer.UI.MainWindow"
         Title="NKExplorer"
+        Icon="avares://NKExplorer/Assets/NKExplorer.png"
         Width="1180" Height="760"
         MinWidth="700" MinHeight="420"
         WindowStartupLocation="CenterScreen">
@@ -12,8 +13,7 @@
       <Grid RowDefinitions="Auto,Auto">
         <Grid ColumnDefinitions="Auto,*" Margin="8,4,8,0">
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <PathIcon Data="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.4h7a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"
-                      Width="19" Height="19" Foreground="{DynamicResource AccentBrush}" Margin="4,0,2,0" />
+            <Image Source="avares://NKExplorer/Assets/NKExplorer.png" Width="19" Height="19" Margin="4,0,2,0" />
           </StackPanel>
           <Menu Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center" Background="Transparent">
             <MenuItem Header="파일(_F)">
@@ -39,8 +39,6 @@
               <Separator />
               <MenuItem Header="새로 고침" InputGesture="F5" Click="OnRefresh" />
               <MenuItem x:Name="HiddenFilesMenu" Header="숨김 항목 표시" ToggleType="CheckBox" Click="OnToggleHidden" />
-              <Separator />
-              <MenuItem Header="설정…" InputGesture="Ctrl+," Click="OnSettings" />
             </MenuItem>
             <MenuItem Header="이동(_G)">
               <MenuItem Header="뒤로" InputGesture="Alt+Left" Click="OnBack" />
@@ -50,6 +48,8 @@
               <MenuItem Header="즐겨찾기 추가/제거" Click="OnToggleFavorite" />
             </MenuItem>
             <MenuItem Header="도움말(_H)">
+              <MenuItem Header="설정…" InputGesture="Ctrl+," Click="OnSettings" />
+              <Separator />
               <MenuItem Header="NKExplorer 정보" Click="OnAbout" />
             </MenuItem>
           </Menu>

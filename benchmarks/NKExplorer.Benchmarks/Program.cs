@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using NKExplorer.Benchmarks;
 using NKExplorer.Core;
 
 const string directoryPrefix = "NKExplorer-benchmark-";
@@ -7,6 +8,27 @@ const string ownerFileName = ".nkexplorer-benchmark-owner";
 const int defaultFileCount = 10_000;
 const int defaultIterations = 7;
 
+if (args.Length >= 1 && args[0] == "--synthetic")
+{
+    if (args.Length > 3 || !TryReadPositiveInt(args, 1, 100_000, 1_000_000, out int syntheticCount) ||
+        !TryReadPositiveInt(args, 2, defaultIterations, 100, out int syntheticIterations))
+    {
+        Console.Error.WriteLine("사용법: NKExplorer.Benchmarks --synthetic [항목 수: 1~1000000] [반복 수: 1~100]");
+        return 1;
+    }
+    SyntheticBenchmarks.Run(syntheticCount, syntheticIterations);
+    return 0;
+}
+if (args.Length >= 1 && args[0] == "--ui")
+{
+    if (args.Length > 3 || !TryReadPositiveInt(args, 1, 100_000, 1_000_000, out int uiCount) ||
+        !TryReadPositiveInt(args, 2, defaultIterations, 100, out int uiIterations))
+    {
+        Console.Error.WriteLine("사용법: NKExplorer.Benchmarks --ui [항목 수: 1~1000000] [반복 수: 1~100]");
+        return 1;
+    }
+    return NKExplorer.Benchmarks.UiBenchmarks.Run(uiCount, uiIterations);
+}
 if (args.Length > 2 || !TryReadPositiveInt(args, 0, defaultFileCount, 1_000_000, out int fileCount) ||
     !TryReadPositiveInt(args, 1, defaultIterations, 100, out int iterations))
 {
