@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace NKExplorer.Configuration;
 
-/// <summary>Reads and atomically writes the current user's UTF-8 settings file.</summary>
+/// <summary>Reads and atomically writes the current user's UTF-8 settings and recent-history files.</summary>
 /// <remarks>
 /// Without an explicit directory the store prefers the roaming profile, then the local profile,
 /// then a dot folder in the user profile, then a per-user dot folder beside the executable.
@@ -14,6 +14,7 @@ namespace NKExplorer.Configuration;
 public sealed class SettingsStore
 {
     private const string FileName = "settings.json";
+    private const string RecentFileName = "recent.json";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -25,6 +26,7 @@ public sealed class SettingsStore
     private readonly object syncRoot = new();
     private readonly string[] candidates;
     private string? selectedDirectory;
+    private string? selectedRecentDirectory;
 
     public SettingsStore(string? directoryPath = null)
         : this(directoryPath is null ? GetDefaultDirectories() : [directoryPath])
@@ -35,6 +37,7 @@ public sealed class SettingsStore
     {
         candidates = RemoveDuplicates(directories);
         selectedDirectory = candidates.Length == 0 ? null : candidates[0];
+        selectedRecentDirectory = selectedDirectory;
     }
 
     /// <summary>Creates a store over an explicit, ordered candidate list. Used by tests.</summary>
@@ -45,26 +48,18 @@ public sealed class SettingsStore
 
     public string FilePath => DirectoryPath.Length == 0 ? string.Empty : Path.Combine(DirectoryPath, FileName);
 
+    /// <summary>The location of the recent-history file, tracked independently from settings.json.</summary>
+    public string RecentFilePath => RecentDirectoryPath.Length == 0 ? string.Empty : Path.Combine(RecentDirectoryPath, RecentFileName);
+
+    private string RecentDirectoryPath => selectedRecentDirectory ?? candidates.FirstOrDefault() ?? string.Empty;
+
     public UserSettings Load()
     {
         lock (syncRoot)
         {
-            UserSettings? newest = null;
-            string? newestDirectory = null;
-            DateTime newestWriteTime = DateTime.MinValue;
-            foreach (string directory in candidates)
-            {
-                string path = Path.Combine(directory, FileName);
-                // A newer but corrupt file must not hide an older valid one.
-                if (!TryRead(path, out UserSettings? settings, out DateTime writeTime)) continue;
-                if (newest is not null && writeTime <= newestWriteTime) continue;
-                newest = settings;
-                newestDirectory = directory;
-                newestWriteTime = writeTime;
-            }
-
+            UserSettings? newest = ReadNewest<UserSettings>(FileName, out string? newestDirectory);
+            if (newestDirectory is not null) selectedDirectory = newestDirectory;
             if (newest is null) return new UserSettings();
-            selectedDirectory = newestDirectory;
             return Normalize(newest);
         }
     }
@@ -76,35 +71,94 @@ public sealed class SettingsStore
 
         lock (syncRoot)
         {
-            List<string> attempts = AttemptOrder();
-            if (attempts.Count == 0)
-                throw new IOException("설정을 저장할 위치를 찾을 수 없습니다. 사용자 프로필 폴더를 확인하세요.");
-
-            List<(string Directory, Exception Error)> failures = [];
-            foreach (string directory in attempts)
-            {
-                try
-                {
-                    SaveAtomic(directory, settings);
-                    selectedDirectory = directory;
-                    return;
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
-                {
-                    failures.Add((directory, error));
-                }
-            }
-
-            throw new IOException(
-                "설정을 저장할 수 없습니다: " + string.Join(" | ", failures.Select(failure => failure.Directory)),
-                new AggregateException(failures.Select(failure => failure.Error)));
+            string directory = SaveToCandidates(FileName, settings, selectedDirectory, "settings");
+            selectedDirectory = directory;
         }
     }
 
-    private List<string> AttemptOrder()
+    /// <summary>Reads the saved recent-folder list; a missing or corrupt file yields an empty list.</summary>
+    public IReadOnlyList<string> LoadRecent()
+    {
+        lock (syncRoot)
+        {
+            RecentFile? newest = ReadNewest<RecentFile>(RecentFileName, out string? newestDirectory);
+            if (newestDirectory is not null) selectedRecentDirectory = newestDirectory;
+            if (newest?.Items is not { } items) return [];
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<string>();
+            foreach (string item in items)
+            {
+                if (string.IsNullOrWhiteSpace(item)) continue;
+                string normalized;
+                try { normalized = Path.TrimEndingDirectorySeparator(item.Trim()); }
+                catch (ArgumentException) { continue; }
+                if (normalized.Length == 0 || !seen.Add(normalized)) continue;
+                result.Add(normalized);
+            }
+            return result;
+        }
+    }
+
+    /// <summary>Atomically writes the recent-folder list. An empty list explicitly clears the history.</summary>
+    public void SaveRecent(IReadOnlyList<string> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        lock (syncRoot)
+        {
+            var payload = new RecentFile { Items = paths.Where(path => !string.IsNullOrWhiteSpace(path)).ToList() };
+            string directory = SaveToCandidates(RecentFileName, payload, selectedRecentDirectory, "recent history");
+            selectedRecentDirectory = directory;
+        }
+    }
+
+    private T? ReadNewest<T>(string fileName, out string? newestDirectory) where T : class
+    {
+        T? newest = null;
+        newestDirectory = null;
+        DateTime newestWriteTime = DateTime.MinValue;
+        foreach (string directory in candidates)
+        {
+            string path = Path.Combine(directory, fileName);
+            // A newer but corrupt file must not hide an older valid one.
+            if (!TryRead<T>(path, out T? value, out DateTime writeTime)) continue;
+            if (newest is not null && writeTime <= newestWriteTime) continue;
+            newest = value;
+            newestDirectory = directory;
+            newestWriteTime = writeTime;
+        }
+        return newest;
+    }
+
+    private string SaveToCandidates<T>(string fileName, T value, string? selected, string label)
+    {
+        List<string> attempts = AttemptOrder(selected);
+        if (attempts.Count == 0)
+            throw new IOException("설정을 저장할 위치를 찾을 수 없습니다. 사용자 프로필 폴더를 확인하세요.");
+
+        List<(string Directory, Exception Error)> failures = [];
+        foreach (string directory in attempts)
+        {
+            try
+            {
+                SaveAtomic(directory, fileName, value);
+                return directory;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                failures.Add((directory, error));
+            }
+        }
+
+        throw new IOException(
+            $"{(label == "settings" ? "설정" : "최근 기록")}을 저장할 수 없습니다: " + string.Join(" | ", failures.Select(failure => failure.Directory)),
+            new AggregateException(failures.Select(failure => failure.Error)));
+    }
+
+    private List<string> AttemptOrder(string? selected)
     {
         var order = new List<string>(candidates.Length + 1);
-        if (selectedDirectory is { } selected) order.Add(selected);
+        if (selected is not null) order.Add(selected);
         foreach (string directory in candidates)
         {
             if (!order.Contains(directory, StringComparer.OrdinalIgnoreCase)) order.Add(directory);
@@ -112,19 +166,20 @@ public sealed class SettingsStore
         return order;
     }
 
-    private static void SaveAtomic(string directory, UserSettings settings)
+    private static void SaveAtomic<T>(string directory, string fileName, T value)
     {
         Directory.CreateDirectory(directory);
-        string temporaryPath = Path.Combine(directory, $".settings-{Guid.NewGuid():N}.tmp");
+        string prefix = fileName.StartsWith("recent", StringComparison.Ordinal) ? ".recent-" : ".settings-";
+        string temporaryPath = Path.Combine(directory, $"{prefix}{Guid.NewGuid():N}.tmp");
         try
         {
             using (var file = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                JsonSerializer.Serialize(file, settings, JsonOptions);
+                JsonSerializer.Serialize(file, value, JsonOptions);
             }
 
-            // A same-directory rename avoids leaving a partially written settings file.
-            File.Move(temporaryPath, Path.Combine(directory, FileName), overwrite: true);
+            // A same-directory rename avoids leaving a partially written file.
+            File.Move(temporaryPath, Path.Combine(directory, fileName), overwrite: true);
         }
         finally
         {
@@ -147,17 +202,17 @@ public sealed class SettingsStore
         }
     }
 
-    private static bool TryRead(string path, out UserSettings? settings, out DateTime writeTime)
+    private static bool TryRead<T>(string path, out T? value, out DateTime writeTime) where T : class
     {
-        settings = null;
+        value = null;
         writeTime = DateTime.MinValue;
         try
         {
             DateTime stamp = File.GetLastWriteTimeUtc(path);
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            UserSettings? parsed = JsonSerializer.Deserialize<UserSettings>(file, JsonOptions);
+            T? parsed = JsonSerializer.Deserialize<T>(file, JsonOptions);
             if (parsed is null) return false;
-            settings = parsed;
+            value = parsed;
             writeTime = stamp;
             return true;
         }
@@ -257,6 +312,55 @@ public sealed class SettingsStore
         int selectedIndex = savedTabs.Take(savedIndex + 1).Count(path => !string.IsNullOrWhiteSpace(path)) - 1;
         settings.OpenTabs = savedTabs.Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
         settings.ActiveTabIndex = Math.Clamp(selectedIndex, 0, Math.Max(0, settings.OpenTabs.Count - 1));
+
+        settings.PreviewCacheSizeMB = Math.Clamp(settings.PreviewCacheSizeMB, 32, 2048);
+        settings.RecentLimit = Math.Clamp(settings.RecentLimit, 5, 50);
+        settings.FontSize = Math.Clamp(settings.FontSize, 10, 24);
+        settings.ListItemSpacing = Math.Clamp(settings.ListItemSpacing, 0, 24);
+        settings.TileItemSpacing = Math.Clamp(settings.TileItemSpacing, 0, 24);
+        settings.SidebarItemSpacing = Math.Clamp(settings.SidebarItemSpacing, 0, 24);
+        settings.TabSpacing = Math.Clamp(settings.TabSpacing, 0, 24);
+        settings.FontFamilyName = string.IsNullOrWhiteSpace(settings.FontFamilyName) ? null : settings.FontFamilyName.Trim();
+        settings.TabBackground = NormalizeColor(settings.TabBackground);
+        settings.SidebarBackground = NormalizeColor(settings.SidebarBackground);
+        settings.ExplorerBackground = NormalizeColor(settings.ExplorerBackground);
+        settings.NavigationBackground = NormalizeColor(settings.NavigationBackground);
+        settings.StatusBackground = NormalizeColor(settings.StatusBackground);
+
+        var layouts = new List<TabLayoutSettings>();
+        foreach (TabLayoutSettings? layout in settings.TabLayouts ?? [])
+        {
+            if (layout is null) continue;
+            var savedPaths = layout.Paths ?? [];
+            int savedPane = Math.Clamp(layout.ActivePaneIndex, 0, Math.Max(0, savedPaths.Count - 1));
+            int selectedPane = savedPaths.Take(savedPane + 1).Count(path => !string.IsNullOrWhiteSpace(path)) - 1;
+            var paths = savedPaths.Where(path => !string.IsNullOrWhiteSpace(path)).Take(4).ToList();
+            if (paths.Count == 0) continue;
+            layouts.Add(new TabLayoutSettings
+            {
+                Paths = paths,
+                ActivePaneIndex = Math.Clamp(selectedPane, 0, paths.Count - 1)
+            });
+        }
+        settings.TabLayouts = layouts;
         return settings;
+    }
+
+    /// <summary>Accepts an opaque #RRGGBB color; anything else falls back to the theme default.</summary>
+    internal static string? NormalizeColor(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        string trimmed = value.Trim();
+        if (trimmed.Length != 7 || trimmed[0] != '#') return null;
+        for (int index = 1; index < trimmed.Length; index++)
+        {
+            if (!Uri.IsHexDigit(trimmed[index])) return null;
+        }
+        return "#" + trimmed[1..].ToUpperInvariant();
+    }
+
+    private sealed class RecentFile
+    {
+        public List<string>? Items { get; set; }
     }
 }

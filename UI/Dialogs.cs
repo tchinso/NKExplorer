@@ -10,15 +10,30 @@ namespace NKExplorer.UI;
 internal static class Dialogs
 {
     public static void Info(Window owner, string title, string message) =>
-        Show(owner, title, message, warning: false, confirm: false);
+        ShowMessage(owner, title, message, warning: false, confirm: false);
 
     public static void Warn(Window owner, string title, string message) =>
-        Show(owner, title, message, warning: true, confirm: false);
+        ShowMessage(owner, title, message, warning: true, confirm: false);
 
-    public static bool Confirm(Window owner, string title, string message) =>
-        Show(owner, title, message, warning: true, confirm: true);
+    /// <summary>Asks a yes/no question and waits for the answer; closing the dialog means no.</summary>
+    public static async Task<bool> ConfirmAsync(Window owner, string title, string message)
+    {
+        (Window dialog, Button ok, Button cancel) = BuildMessage(owner, title, message, warning: true, confirm: true);
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(owner);
+    }
 
-    private static bool Show(Window owner, string title, string message, bool warning, bool confirm)
+    private static void ShowMessage(Window owner, string title, string message, bool warning, bool confirm)
+    {
+        (Window dialog, Button ok, Button cancel) = BuildMessage(owner, title, message, warning, confirm);
+        ok.Click += (_, _) => dialog.Close();
+        cancel.Click += (_, _) => dialog.Close();
+        _ = dialog.ShowDialog(owner);
+    }
+
+    private static (Window Dialog, Button Ok, Button Cancel) BuildMessage(Window owner, string title, string message,
+        bool warning, bool confirm)
     {
         var dialog = new Window
         {
@@ -66,16 +81,11 @@ internal static class Dialogs
         layout.Children.Add(body);
         layout.Children.Add(buttons);
         dialog.Content = layout;
-
-        bool accepted = false;
-        ok.Click += (_, _) => { accepted = true; dialog.Close(); };
-        cancel.Click += (_, _) => dialog.Close();
-        dialog.ShowDialog(owner);
-        return accepted;
+        return (dialog, ok, cancel);
     }
 
     /// <summary>Asks for a single line of text; returns null when cancelled.</summary>
-    public static string? Prompt(Window owner, string title, string initialValue)
+    public static async Task<string?> PromptAsync(Window owner, string title, string initialValue)
     {
         var dialog = new Window
         {
@@ -102,15 +112,14 @@ internal static class Dialogs
         layout.Children.Add(buttons);
         dialog.Content = layout;
 
-        string? result = null;
-        ok.Click += (_, _) => { result = input.Text; dialog.Close(); };
-        cancel.Click += (_, _) => dialog.Close();
+        ok.Click += (_, _) => dialog.Close(input.Text);
+        cancel.Click += (_, _) => dialog.Close(string.Empty);
         dialog.Opened += (_, _) =>
         {
             input.Focus();
             input.SelectAll();
         };
-        dialog.ShowDialog(owner);
-        return result;
+        string? result = await dialog.ShowDialog<string?>(owner);
+        return string.IsNullOrEmpty(result) ? null : result;
     }
 }

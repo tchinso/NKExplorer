@@ -12,6 +12,8 @@ internal sealed class ExplorerTab : IDisposable
     private readonly List<string> history = [];
     private readonly DispatcherTimer refreshTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     private readonly Action<Action> post;
+    private readonly Func<string, bool>? isRecentFolder;
+    private bool longPathsEnabled;
     private CancellationTokenSource? loadCancellation;
     private CancellationTokenSource? viewCancellation;
     private FileSystemWatcher? watcher;
@@ -28,12 +30,15 @@ internal sealed class ExplorerTab : IDisposable
     private bool closing;
 
     public ExplorerTab(bool showHiddenFiles, Action<Action> post, double renderScale = 1,
-        DirectoryIndexCache? indexCache = null)
+        DirectoryIndexCache? indexCache = null, Func<string, bool>? isRecentFolder = null,
+        bool longPathsEnabled = true, PreviewBitmapStore? sharedStore = null)
     {
         this.post = post;
         this.indexCache = indexCache;
+        this.isRecentFolder = isRecentFolder;
+        this.longPathsEnabled = longPathsEnabled;
         showHidden = showHiddenFiles;
-        cache = new PreviewImageCache(renderScale);
+        cache = new PreviewImageCache(renderScale, sharedStore);
         Preview = new ExplorerView { Cache = cache };
         if (indexCache is not null) indexCache.SnapshotsChanged += OnIndexSnapshotsChanged;
         Preview.SelectionChanged += (_, _) => StateChanged?.Invoke(this);
@@ -78,6 +83,7 @@ internal sealed class ExplorerTab : IDisposable
     public bool SortDescending => descending;
     /// <summary>True while a media column sorts read shell properties for the whole filtered list.</summary>
     public bool IsCollectingMetadata => collectingMetadata;
+    public bool LongPathsEnabled { get => longPathsEnabled; set => longPathsEnabled = value; }
 
     public IReadOnlyList<FileEntry> SelectedEntries() =>
         Preview.SelectedPreviews.Select(preview => preview.Entry).ToArray();
@@ -109,8 +115,9 @@ internal sealed class ExplorerTab : IDisposable
     internal static string? ParentPath(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
-        // A trailing separator otherwise lets the parent resolve to the folder itself.
-        return Directory.GetParent(NormalizePath(path))?.FullName;
+        try { return PathPolicy.Parent(PathPolicy.Normalize(path)); }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        { return null; }
     }
 
     public void SetPendingPath(string path) => PendingPath = path;
@@ -165,6 +172,14 @@ internal sealed class ExplorerTab : IDisposable
     /// <summary>Asks mounted rows to load fresh icons, for example after showing hidden items.</summary>
     public void RefreshIcons() => Preview.RefreshIcons();
 
+    /// <summary>Reapplies the recent-folder highlight to existing previews only.</summary>
+    public void RefreshRecentHighlights()
+    {
+        if (isRecentFolder is null) return;
+        foreach (EntryPreview preview in Preview.AllEntries)
+            preview.IsRecentFolder = preview.Entry.IsDirectory && isRecentFolder(preview.Entry.FullPath);
+    }
+
     public void FocusList() => Preview.FocusList();
 
     private async Task LoadAsync(string input, NavigationKind kind, int newHistoryIndex)
@@ -172,14 +187,23 @@ internal sealed class ExplorerTab : IDisposable
         string path;
         try
         {
-            string expanded = Environment.ExpandEnvironmentVariables(input.Trim().Trim('"'));
-            // One spelling per folder keeps history, favorites and the location
-            // comparison from splitting on a trailing separator.
-            path = NormalizePath(Path.GetFullPath(expanded, CurrentPath ?? Environment.CurrentDirectory));
+            path = PathPolicy.Normalize(input, CurrentPath ?? Environment.CurrentDirectory);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             Error = exception.Message;
+            StateChanged?.Invoke(this);
+            return;
+        }
+
+        // Leaving a long folder for its real parent stays possible even at 260+
+        // characters; arbitrary entry into another long path stays gated.
+        bool isCurrentParent = CurrentPath is { } currentPath &&
+            PathPolicy.Parent(currentPath) is { } currentParent &&
+            string.Equals(currentParent, path, StringComparison.OrdinalIgnoreCase);
+        if (!longPathsEnabled && !isCurrentParent && PathPolicy.IsLongPath(path))
+        {
+            Error = "260자 이상의 긴 경로는 설정 > 일반의 '긴 경로(260자 이상) 지원'을 켜야 열 수 있습니다.";
             StateChanged?.Invoke(this);
             return;
         }
@@ -199,6 +223,7 @@ internal sealed class ExplorerTab : IDisposable
             bool changedLocation = !string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase);
             allEntries = entries;
             CurrentPath = path;
+            Preview.BackgroundPath = path;
             if (kind == NavigationKind.New && (historyIndex < 0 || !string.Equals(history[historyIndex], path, StringComparison.OrdinalIgnoreCase)))
             {
                 if (historyIndex + 1 < history.Count) history.RemoveRange(historyIndex + 1, history.Count - historyIndex - 1);
@@ -233,6 +258,7 @@ internal sealed class ExplorerTab : IDisposable
         viewCancellation?.Dispose();
         var cancellation = new CancellationTokenSource();
         viewCancellation = cancellation;
+        CancellationToken token = cancellation.Token;
         int version = ++viewVersion;
         // A newer view supersedes any media collection the previous one started.
         if (collectingMetadata)
@@ -254,18 +280,18 @@ internal sealed class ExplorerTab : IDisposable
         {
             List<FileEntry> filtered;
             if (query.Filter.Length == 0)
-                filtered = await listing.FilterAsync(snapshot, query, cancellation.Token);
+                filtered = await listing.FilterAsync(snapshot, query, token);
             else if (CurrentPath is { } currentPath && indexCache?.FindForUse(currentPath) is { } indexed &&
                 indexed.IsIndexedFolder(currentPath))
             {
                 // A completed index for this folder (or an ancestor) makes the
                 // search recursive, but only below the folder the tab shows.
                 filtered = await Task.Run(
-                    () => indexed.Search(currentPath, query.Filter, query.ShowHidden, cancellation.Token),
-                    cancellation.Token);
+                    () => indexed.Search(currentPath, query.Filter, query.ShowHidden, token),
+                    token);
             }
             else
-                filtered = await listing.FilterAsync(snapshot, query, cancellation.Token);
+                filtered = await listing.FilterAsync(snapshot, query, token);
 
             // Capture folder totals once for this view; the comparer must not
             // consult the mutable cache during List.Sort.
@@ -289,7 +315,7 @@ internal sealed class ExplorerTab : IDisposable
                 UpdateCollectingMetadata(version, true);
                 try
                 {
-                    mediaKeys = await cache.ReadSortKeysAsync(filtered, cancellation.Token);
+                    mediaKeys = await cache.ReadSortKeysAsync(filtered, token);
                 }
                 finally { UpdateCollectingMetadata(version, false); }
             }
@@ -301,12 +327,15 @@ internal sealed class ExplorerTab : IDisposable
                 };
             }
 
-            List<FileEntry> result = await listing.SortAsync(filtered, query, cancellation.Token);
+            List<FileEntry> result = await listing.SortAsync(filtered, query, token);
             if (closing || version != viewVersion || cancellation.IsCancellationRequested) return;
             Preview.CaptureSelection();
             visibleEntries = result.Select(entry => new EntryPreview(entry, cache,
                 entry.IsDirectory && folderSizes is not null &&
-                folderSizes.TryGetValue(entry.FullPath, out long total) ? total : null)).ToList();
+                folderSizes.TryGetValue(entry.FullPath, out long total) ? total : null)
+            {
+                IsRecentFolder = entry.IsDirectory && isRecentFolder?.Invoke(entry.FullPath) == true
+            }).ToList();
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
             Preview.ApplySortIndicator(sortColumn, descending);

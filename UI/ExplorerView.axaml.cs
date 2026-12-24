@@ -1,10 +1,13 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Markup.Xaml.Templates;
 using Avalonia.Platform.Storage;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
+using System.Runtime.InteropServices;
 
 namespace NKExplorer.UI;
 
@@ -15,7 +18,15 @@ namespace NKExplorer.UI;
 /// </summary>
 public sealed partial class ExplorerView : UserControl
 {
-    private const double TileCellWidth = 140;
+    /// <summary>The width of one tile cell including its horizontal spacing.</summary>
+    internal double TileCellWidth { get; private set; } = 140;
+
+    internal void SetTileCellWidth(double width)
+    {
+        if (width <= 0 || Math.Abs(width - TileCellWidth) < 0.01) return;
+        TileCellWidth = width;
+        RebuildTileRows(force: true);
+    }
     private readonly List<EntryPreview> entries = [];
     private readonly HashSet<EntryPreview> tileSelection = [];
     private readonly HashSet<string> selectedPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -24,10 +35,16 @@ public sealed partial class ExplorerView : UserControl
     private EntryPreview? anchor;
     private EntryPreview? pressedPreview;
     private PointerPressedEventArgs? dragStart;
+    private PointerPressedEventArgs? lastPress;
     private Point dragOrigin;
     private bool tileView;
     private bool syncingSelection;
     private int lastRowCount = -1;
+    private bool singleClickOpen;
+    private bool doubleClickBackgroundUp;
+    private readonly DispatcherTimer singleClickTimer = new();
+    private EntryPreview? pendingOpenPreview;
+    private string visibleColumns = "*,150,110,100,110,90";
 
     public ExplorerView()
     {
@@ -39,6 +56,7 @@ public sealed partial class ExplorerView : UserControl
         List.AddHandler(PointerPressedEvent, OnPointerPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         List.AddHandler(PointerMovedEvent, OnPointerMoved, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         List.AddHandler(PointerReleasedEvent, OnPointerReleased, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        List.AddHandler(PointerCaptureLostEvent, OnPointerCaptureLost, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
         // Rows and tiles handle the pointer themselves, so the gesture must be
         // observed even when a container reports the event as handled.
         List.AddHandler(DoubleTappedEvent, OnDoubleTapped,
@@ -47,8 +65,97 @@ public sealed partial class ExplorerView : UserControl
         List.AddHandler(DragDrop.DragOverEvent, OnDragOver);
         List.AddHandler(DragDrop.DropEvent, OnDrop);
         DragDrop.SetAllowDrop(List, true);
-        List.SizeChanged += (_, _) => RebuildTileRows();
+        List.SizeChanged += (_, _) =>
+        {
+            RebuildTileRows();
+            UpdateDetailsColumns();
+        };
+        List.ContainerPrepared += (_, args) =>
+            Dispatcher.UIThread.Post(() => ApplyDetailColumnsTo(args.Container), DispatcherPriority.Loaded);
+        singleClickTimer.Tick += (_, _) => CompletePendingOpen();
+        UpdateDetailsColumns();
     }
+
+    /// <summary>The currently visible details columns, in header order: name, modified, type, size, resolution, duration.</summary>
+    internal IReadOnlyList<bool> VisibleDetailColumns { get; private set; } = [true, true, true, true, true, true];
+
+    internal string DetailsColumnsText => visibleColumns;
+
+    /// <summary>
+    /// Narrows the details layout by hiding playback time, resolution, type,
+    /// modified date and finally size; the name column always remains and wide
+    /// views restore all six columns.
+    /// </summary>
+    private void UpdateDetailsColumns()
+    {
+        double width = List.Bounds.Width;
+        bool size = true, modified = true, type = true, resolution = true, duration = true;
+        const double nameMinimum = 160;
+        bool Fits() => width <= 0 || width >= nameMinimum + (size ? 100 : 0) + (modified ? 150 : 0) +
+            (type ? 110 : 0) + (resolution ? 110 : 0) + (duration ? 90 : 0);
+        if (!Fits()) duration = false;
+        if (!Fits()) resolution = false;
+        if (!Fits()) type = false;
+        if (!Fits()) modified = false;
+        if (!Fits()) size = false;
+        string text = $"*{(modified ? ",150" : ",0")}{(type ? ",110" : ",0")}{(size ? ",100" : ",0")}" +
+            $"{(resolution ? ",110" : ",0")}{(duration ? ",90" : ",0")}";
+        ModifiedHeader.IsVisible = modified;
+        TypeHeader.IsVisible = type;
+        SizeHeader.IsVisible = size;
+        ResolutionHeader.IsVisible = resolution;
+        DurationHeader.IsVisible = duration;
+        if (text == visibleColumns && headerApplied) return;
+        visibleColumns = text;
+        VisibleDetailColumns = [true, modified, type, size, resolution, duration];
+        headerApplied = true;
+        ApplyDetailColumns();
+    }
+
+    private bool headerApplied;
+
+    private void ApplyDetailColumns()
+    {
+        HeaderGrid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+        foreach (Grid grid in List.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Classes.Contains("detailGrid")))
+            grid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+    }
+
+    private void ApplyDetailColumnsTo(Control? container)
+    {
+        if (container is null) return;
+        if (container is Grid self && self.Classes.Contains("detailGrid"))
+            self.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+        foreach (Grid grid in container.GetVisualDescendants().OfType<Grid>().Where(grid => grid.Classes.Contains("detailGrid")))
+            grid.ColumnDefinitions = new ColumnDefinitions(visibleColumns);
+    }
+
+    /// <summary>How long a single click waits to tell an open from the first half of a rename double-click.</summary>
+    internal TimeSpan SingleClickDelay { get; set; } = TimeSpan.FromMilliseconds(GetDoubleClickTime());
+
+    internal bool SingleClickOpenActive => singleClickOpen;
+
+    internal bool DoubleClickBackgroundUpActive => doubleClickBackgroundUp;
+
+    internal bool HasPendingSingleClickOpen => pendingOpenPreview is not null;
+
+    /// <summary>Applies the click preferences shared by details and tile views.</summary>
+    internal void ApplyClickSettings(bool openOnSingleClick, bool upOnBackgroundDoubleClick)
+    {
+        singleClickOpen = openOnSingleClick;
+        doubleClickBackgroundUp = upOnBackgroundDoubleClick;
+        if (!singleClickOpen) CancelPendingOpen();
+    }
+
+    /// <summary>Simulates the release of a single click for tests without a pointer device.</summary>
+    internal void ScheduleOpenForTests(EntryPreview preview)
+    {
+        if (!entries.Contains(preview)) return;
+        SchedulePendingOpen(preview);
+    }
+
+    /// <summary>Fires the pending single-click open immediately, as the delay timer would.</summary>
+    internal void CompletePendingOpenForTests() => CompletePendingOpen();
 
     /// <summary>Raised when the set of selected rows changes.</summary>
     public event EventHandler? SelectionChanged;
@@ -91,6 +198,9 @@ public sealed partial class ExplorerView : UserControl
 
     internal void SetEntries(IReadOnlyList<EntryPreview> value)
     {
+        CancelPendingOpen();
+        dragStart = null;
+        lastPress = null;
         syncingSelection = true;
         try
         {
@@ -172,6 +282,7 @@ public sealed partial class ExplorerView : UserControl
 
     internal void ClearSelection()
     {
+        CancelPendingOpen();
         if (!tileView)
         {
             syncingSelection = true;
@@ -185,6 +296,7 @@ public sealed partial class ExplorerView : UserControl
     /// <summary>Drops the remembered selection, for a newly opened folder.</summary>
     internal void ResetSelection()
     {
+        CancelPendingOpen();
         selectedPaths.Clear();
         anchor = null;
         if (!tileView)
@@ -321,6 +433,7 @@ public sealed partial class ExplorerView : UserControl
         PointerPoint point = e.GetCurrentPoint(List);
         if (point.Properties.IsRightButtonPressed)
         {
+            CancelPendingOpen();
             EntryPreview? target = PreviewAt(e.Source as Visual);
             if (target is not null && !IsSelected(target))
             {
@@ -333,9 +446,22 @@ public sealed partial class ExplorerView : UserControl
         }
 
         if (!point.Properties.IsLeftButtonPressed) return;
+        EntryPreview? pressed = PreviewAt(e.Source as Visual);
+        if (pressed is not null && TryBeginSingleClickRename(pressed))
+        {
+            // The second press of a double click cancels the reserved open and
+            // turns the gesture into one rename command.
+            e.Handled = true;
+            return;
+        }
+
+        if (!e.KeyModifiers.HasFlag(KeyModifiers.Control) && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            CancelPendingOpen();
         dragStart = e;
         dragOrigin = point.Position;
-        pressedPreview = PreviewAt(e.Source as Visual);
+        pressedPreview = pressed;
+        lastPress = pressed is null ? null : e;
+        if (pressed is null) dragStart = null;
         if (!tileView) return;
 
         bool control = e.KeyModifiers.HasFlag(KeyModifiers.Control);
@@ -368,6 +494,8 @@ public sealed partial class ExplorerView : UserControl
 
         PointerPressedEventArgs start = dragStart;
         dragStart = null;
+        lastPress = null;
+        CancelPendingOpen();
         IReadOnlyList<EntryPreview> selected = SelectedPreviews;
         if (selected.Count == 0) return;
         e.Handled = true;
@@ -379,15 +507,87 @@ public sealed partial class ExplorerView : UserControl
 
     private void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        PointerPressedEventArgs? start = lastPress;
+        EntryPreview? releasedOver = PreviewAt(e.Source as Visual);
+        bool wasDragCandidate = dragStart is not null;
         dragStart = null;
+        lastPress = null;
         pressedPreview = null;
+        if (!singleClickOpen || !wasDragCandidate || start is null) return;
+        if (!ReferenceEquals(e.Pointer, start.Pointer) || e.InitialPressMouseButton != MouseButton.Left) return;
+        if (start.KeyModifiers.HasFlag(KeyModifiers.Control) || start.KeyModifiers.HasFlag(KeyModifiers.Shift)) return;
+        if (releasedOver is null || !entries.Contains(releasedOver)) return;
+        // Schedule only when the release stays on the item the press started on.
+        if (PreviewAt(start.Source as Visual) is not EntryPreview pressed || !ReferenceEquals(pressed, releasedOver)) return;
+        SchedulePendingOpen(releasedOver);
+    }
+
+    private void OnPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        CancelPendingOpen();
+        dragStart = null;
+        lastPress = null;
+        pressedPreview = null;
+    }
+
+    private void SchedulePendingOpen(EntryPreview preview)
+    {
+        CancelPendingOpen();
+        pendingOpenPreview = preview;
+        singleClickTimer.Interval = SingleClickDelay;
+        singleClickTimer.Start();
+    }
+
+    /// <summary>Consumes a reserved single-click open as one rename, if it is for this item.</summary>
+    private bool TryBeginSingleClickRename(EntryPreview pressed)
+    {
+        if (!singleClickOpen || !ReferenceEquals(pendingOpenPreview, pressed)) return false;
+        CancelPendingOpen();
+        dragStart = null;
+        lastPress = null;
+        pressedPreview = null;
+        if (!IsSelected(pressed))
+        {
+            SelectSingle(pressed);
+            SelectionChanged?.Invoke(this, EventArgs.Empty);
+        }
+        CommandRequested?.Invoke(this, ExplorerKeyCommand.Rename);
+        return true;
+    }
+
+    internal bool RenameFromSecondPressForTests(EntryPreview preview) => TryBeginSingleClickRename(preview);
+
+    private void CancelPendingOpen()
+    {
+        singleClickTimer.Stop();
+        pendingOpenPreview = null;
+    }
+
+    private void CompletePendingOpen()
+    {
+        singleClickTimer.Stop();
+        EntryPreview? preview = pendingOpenPreview;
+        pendingOpenPreview = null;
+        if (preview is null || !entries.Contains(preview)) return;
+        ActivateRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnDoubleTapped(object? sender, Avalonia.Input.TappedEventArgs e)
     {
         EntryPreview? target = PreviewAt(e.Source as Visual);
+        if (target is null)
+        {
+            if (doubleClickBackgroundUp && IsEmptyBackground(e.Source as Visual))
+            {
+                e.Handled = true;
+                CommandRequested?.Invoke(this, ExplorerKeyCommand.Up);
+            }
+            return;
+        }
+        // In single-click mode the second press already requested a rename.
+        if (singleClickOpen) { e.Handled = true; return; }
         // A row that already disappeared must never open the previous folder.
-        if (target is null || !entries.Contains(target)) return;
+        if (!entries.Contains(target)) return;
         if (!IsSelected(target))
         {
             SelectSingle(target);
@@ -473,37 +673,36 @@ public sealed partial class ExplorerView : UserControl
 
     private void OnDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = DragDropEffects.None;
-        string[] paths = DroppedPaths(e);
-        if (paths.Length == 0) return;
-        string? target = DropTarget(e);
-        if (target is null) return;
-        bool move = IsMoveDrop(e, paths, target);
-        e.DragEffects = move ? DragDropEffects.Move : DragDropEffects.Copy;
+        if (!TryDecideDrop(e, out DropDecision decision))
+        {
+            e.DragEffects = DragDropEffects.None;
+            return;
+        }
+        e.DragEffects = decision.Move ? DragDropEffects.Move : DragDropEffects.Copy;
     }
 
     private void OnDrop(object? sender, DragEventArgs e)
     {
-        string[] paths = DroppedPaths(e);
-        if (paths.Length == 0) return;
-        string? target = DropTarget(e);
-        if (target is null) return;
-        PathsDropped?.Invoke(this, new ExplorerDropRequest(paths, target, IsMoveDrop(e, paths, target)));
+        if (!TryDecideDrop(e, out DropDecision decision)) return;
+        PathsDropped?.Invoke(this, new ExplorerDropRequest(DroppedPaths(e), decision.Target!, decision.Move));
         e.Handled = true;
+    }
+
+    private bool TryDecideDrop(DragEventArgs e, out DropDecision decision)
+    {
+        string[] paths = DroppedPaths(e);
+        string? target = DropTarget(e);
+        DragDropEffects allowed = e.DragEffects;
+        if (allowed == DragDropEffects.None) allowed = DragDropEffects.Copy | DragDropEffects.Move;
+        decision = DropPolicy.Decide(paths, target, allowed,
+            e.KeyModifiers.HasFlag(KeyModifiers.Control), e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+        return decision.Allowed;
     }
 
     private static string[] DroppedPaths(DragEventArgs e) =>
         e.DataTransfer?.TryGetFiles() is { Length: > 0 } items
             ? items.Select(item => item.TryGetLocalPath()).OfType<string>().ToArray()
             : [];
-
-    private static bool IsMoveDrop(DragEventArgs e, IReadOnlyList<string> paths, string target)
-    {
-        if (e.KeyModifiers.HasFlag(KeyModifiers.Shift)) return true;
-        if (e.KeyModifiers.HasFlag(KeyModifiers.Control)) return false;
-        string? targetRoot = Path.GetPathRoot(target);
-        return paths.All(path => string.Equals(Path.GetPathRoot(path), targetRoot, StringComparison.OrdinalIgnoreCase));
-    }
 
     private string? DropTarget(DragEventArgs e)
     {
@@ -523,6 +722,17 @@ public sealed partial class ExplorerView : UserControl
             if (ReferenceEquals(visual, List)) return null;
         }
         return null;
+    }
+
+    /// <summary>True only for the empty list surface, not headers, scrollbars or item padding.</summary>
+    private bool IsEmptyBackground(Visual? source)
+    {
+        for (Visual? visual = source; visual is not null; visual = visual.GetVisualParent())
+        {
+            if (visual is ScrollBar or ListBoxItem or Button or TextBox) return false;
+            if (ReferenceEquals(visual, List)) return true;
+        }
+        return false;
     }
 
     private bool IsSelected(EntryPreview preview) =>
@@ -598,6 +808,15 @@ public sealed partial class ExplorerView : UserControl
         if (top is null) return new PixelPoint(0, 0);
         return List.PointToScreen(new Point(24, 24));
     }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        CancelPendingOpen();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
 }
 
 /// <summary>A request to open the shell menu at a screen position.</summary>

@@ -8,7 +8,7 @@
   <Grid RowDefinitions="Auto,Auto,*,Auto">
 
     <!-- 1. Menu + tab strip -->
-    <Border Grid.Row="0" Background="{DynamicResource PanelBackgroundBrush}">
+    <Border x:Name="TabAreaBorder" Grid.Row="0" Background="{DynamicResource TabAreaBackgroundBrush}">
       <Grid RowDefinitions="Auto,Auto">
         <Grid ColumnDefinitions="Auto,*" Margin="8,4,8,0">
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -39,6 +39,8 @@
               <Separator />
               <MenuItem Header="새로 고침" InputGesture="F5" Click="OnRefresh" />
               <MenuItem x:Name="HiddenFilesMenu" Header="숨김 항목 표시" ToggleType="CheckBox" Click="OnToggleHidden" />
+              <Separator />
+              <MenuItem Header="설정…" InputGesture="Ctrl+," Click="OnSettings" />
             </MenuItem>
             <MenuItem Header="이동(_G)">
               <MenuItem Header="뒤로" InputGesture="Alt+Left" Click="OnBack" />
@@ -53,11 +55,29 @@
           </Menu>
         </Grid>
 
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="8,0,8,0">
-          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="42">
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" Margin="8,0,8,0">
+          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="{DynamicResource TabBarHeight}">
             <StackPanel x:Name="TabStrip" Orientation="Horizontal" />
           </ScrollViewer>
-          <Button Grid.Column="1" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="0" Margin="6,4,4,0" VerticalAlignment="Center">
+            <Button x:Name="Split1Button" Classes="icon splitChoice" Tag="1" Click="OnSplitClick"
+                    ToolTip.Tip="단일 보기" AutomationProperties.Name="단일 보기" Width="30" Height="28">
+              <Path Data="M4 4h16v16H4Z" />
+            </Button>
+            <Button x:Name="Split2Button" Classes="icon splitChoice" Tag="2" Click="OnSplitClick"
+                    ToolTip.Tip="2분할 (좌우)" AutomationProperties.Name="2분할" Width="30" Height="28">
+              <Path Data="M4 4h7v16H4ZM13 4h7v16h-7Z" />
+            </Button>
+            <Button x:Name="Split3Button" Classes="icon splitChoice" Tag="3" Click="OnSplitClick"
+                    ToolTip.Tip="3분할" AutomationProperties.Name="3분할" Width="30" Height="28">
+              <Path Data="M4 4h7v16H4ZM13 4h7v7h-7ZM13 13h7v7h-7Z" />
+            </Button>
+            <Button x:Name="Split4Button" Classes="icon splitChoice" Tag="4" Click="OnSplitClick"
+                    ToolTip.Tip="4분할" AutomationProperties.Name="4분할" Width="30" Height="28">
+              <Path Data="M4 4h7v7H4ZM13 4h7v7h-7ZM4 13h7v7H4ZM13 13h7v7h-7Z" />
+            </Button>
+          </StackPanel>
+          <Button Grid.Column="2" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"
                   Width="28" Height="28" Margin="6,4,0,0">
             <Path Data="M12 5v14M5 12h14" StrokeThickness="1.8" StrokeLineCap="Round" />
           </Button>
@@ -66,7 +86,7 @@
     </Border>
 
     <!-- 2. Navigation bar -->
-    <Border Grid.Row="1" Background="{DynamicResource AppBackgroundBrush}" Padding="10,8,10,6">
+    <Border x:Name="NavigationBorder" Grid.Row="1" Background="{DynamicResource NavigationBackgroundBrush}" Padding="10,8,10,6">
       <Grid ColumnDefinitions="Auto,*,Auto">
         <StackPanel Orientation="Horizontal" Spacing="1">
           <Button x:Name="BackButton" Classes="icon" Click="OnBack" ToolTip.Tip="뒤로 (Alt+←)" AutomationProperties.Name="뒤로">
@@ -112,13 +132,13 @@
 
     <!-- 3. Sidebar + content -->
     <Grid Grid.Row="2" ColumnDefinitions="200,5,*">
-      <Border Grid.Column="0" Classes="panel" BorderThickness="0,1,0,0">
+      <Border x:Name="SidebarBorder" Grid.Column="0" Classes="panel" BorderThickness="0,1,0,0" Background="{DynamicResource SidebarBackgroundBrush}">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
           <StackPanel x:Name="Sidebar" Margin="6,0,6,12" />
         </ScrollViewer>
       </Border>
       <GridSplitter Grid.Column="1" Classes="splitter" />
-      <Border Grid.Column="2" Classes="panel" BorderThickness="1,1,0,0" CornerRadius="0">
+      <Border x:Name="ExplorerBorder" Grid.Column="2" Classes="panel" BorderThickness="1,1,0,0" CornerRadius="0" Background="{DynamicResource ExplorerBackgroundBrush}">
         <Grid>
           <ContentControl x:Name="ContentHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
         </Grid>
@@ -126,7 +146,7 @@
     </Grid>
 
     <!-- 4. Status bar -->
-    <Border Grid.Row="3" Classes="status" Height="28">
+    <Border x:Name="StatusBorder" Grid.Row="3" Classes="status" Height="{DynamicResource StatusBarHeight}" Background="{DynamicResource StatusBackgroundBrush}">
       <Grid ColumnDefinitions="*,Auto">
         <TextBlock x:Name="StatusText" Grid.Column="0" Classes="status" />
         <TextBlock x:Name="SortStatusText" Grid.Column="1" Classes="status" />

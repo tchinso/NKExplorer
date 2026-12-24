@@ -17,14 +17,13 @@ internal sealed class PreviewImageCache : IDisposable
     public const double TileIconSize = 112;
 
     // Keep a full 4K tile viewport so scrolling does not evict visible images.
-    private const int MaximumImages = 512;
     private const int MaximumPending = 64;
     private const int MaximumMetadata = 4096;
 
     private readonly ThumbnailProvider thumbnails = new();
     private readonly MediaMetadataReader metadataReader = new();
-    private readonly Dictionary<string, Bitmap> images = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Queue<string> imageOrder = new();
+    private readonly PreviewBitmapStore imageStore;
+    private readonly bool ownsStore;
     private readonly Dictionary<string, MediaMetadata?> metadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> metadataOrder = new();
     private readonly Dictionary<string, Task<MediaMetadata?>> metadataRequests = new(StringComparer.OrdinalIgnoreCase);
@@ -42,11 +41,21 @@ internal sealed class PreviewImageCache : IDisposable
     private bool disposed;
 
     internal PreviewImageCache(double renderScale)
+        : this(renderScale, null)
+    {
+    }
+
+    internal PreviewImageCache(double renderScale, PreviewBitmapStore? sharedStore)
     {
         double scale = renderScale is > 0 and < 8 ? renderScale : 1;
         listPixels = Math.Clamp((int)Math.Round(ListIconSize * scale), 16, 64);
         tilePixels = Math.Clamp((int)Math.Round(TileIconSize * scale), 64, 512);
+        ownsStore = sharedStore is null;
+        imageStore = sharedStore ?? new PreviewBitmapStore(256);
     }
+
+    /// <summary>The decoded-image storage this view resolves icons through.</summary>
+    internal PreviewBitmapStore Store => imageStore;
 
     internal bool UsesThumbnails
     {
@@ -63,7 +72,7 @@ internal sealed class PreviewImageCache : IDisposable
         if (disposed) return;
         FileEntry entry = preview.Entry;
         string key = ImageKey(entry);
-        if (images.TryGetValue(key, out Bitmap? cached))
+        if (imageStore.TryGet(key, out Bitmap? cached) && cached is not null)
         {
             preview.ApplyIcon(cached);
             return;
@@ -108,11 +117,8 @@ internal sealed class PreviewImageCache : IDisposable
         failedOrder.Clear();
         metadata.Clear();
         metadataOrder.Clear();
-        // Published Avalonia bitmaps are owned by their live references (the
-        // displayed Image.Source and the row's weak reference). Dropping them from
-        // the cache must not dispose pixels a control may still be drawing.
-        images.Clear();
-        imageOrder.Clear();
+        // Published bitmaps are owned by their live references (the displayed
+        // Image.Source and the row's weak reference); the shared store is kept.
     }
 
     private async Task LoadImageAsync(EntryPreview preview, FileEntry entry, string key, int requestGeneration, CancellationToken token)
@@ -151,9 +157,7 @@ internal sealed class PreviewImageCache : IDisposable
                 return;
             }
 
-            images[key] = converted;
-            imageOrder.Enqueue(key);
-            while (imageOrder.Count > MaximumImages) EvictImage(imageOrder.Dequeue());
+            imageStore.Add(key, converted);
             preview.ApplyIcon(converted);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -314,12 +318,6 @@ internal sealed class PreviewImageCache : IDisposable
         deferredTimer = null;
     }
 
-    private void EvictImage(string key)
-    {
-        // Release cache ownership only; a realized row may still be drawing it.
-        images.Remove(key);
-    }
-
     private string ImageKey(FileEntry entry) =>
         $"{(tileView ? "t" : "l")}|{entry.FullPath}|{entry.LastWriteTime.UtcTicks}|{entry.Length}|{(tileView ? tilePixels : listPixels)}";
 
@@ -346,8 +344,7 @@ internal sealed class PreviewImageCache : IDisposable
         StopDeferredTimer();
         cancellation.Cancel();
         cancellation.Dispose();
-        images.Clear();
-        imageOrder.Clear();
+        if (ownsStore) imageStore.Dispose();
         metadata.Clear();
         metadataOrder.Clear();
         lock (metadataRequests) metadataRequests.Clear();

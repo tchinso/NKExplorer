@@ -4,7 +4,8 @@
              Background="Transparent">
   <UserControl.Resources>
     <DataTemplate x:Key="DetailsRow">
-      <Grid ColumnDefinitions="*,150,110,100,110,90" Height="30" Background="Transparent">
+      <Border Classes="detailsRow" Classes.recent="{Binding IsRecentFolder}" Background="Transparent">
+      <Grid Classes="detailGrid" ColumnDefinitions="*,150,110,100,110,90" ClipToBounds="True" Height="{DynamicResource ListItemHeight}" Background="Transparent">
         <Grid Grid.Column="0" ColumnDefinitions="Auto,*">
           <Panel Width="20" Height="20" Margin="6,0,10,0" VerticalAlignment="Center">
             <Path Data="{Binding IconGeometry}"
@@ -30,10 +31,11 @@
         <TextBlock Grid.Column="4" Text="{Binding Resolution}" Classes="cell" />
         <TextBlock Grid.Column="5" Text="{Binding Duration}" Classes="cell" />
       </Grid>
+      </Border>
     </DataTemplate>
 
     <DataTemplate x:Key="TileItem">
-      <Border Classes="tile" Width="132" Margin="4" Padding="8"
+      <Border Classes="tile" Classes.recent="{Binding IsRecentFolder}" Padding="8"
               ToolTip.Tip="{Binding FullPath}"
               Classes.selected="{Binding IsSelected}">
         <StackPanel Spacing="6">
@@ -76,7 +78,7 @@
 
   <Grid RowDefinitions="Auto,*">
     <Border x:Name="HeaderHost" Grid.Row="0" Classes="columnHeader">
-      <Grid ColumnDefinitions="*,150,110,100,110,90" Height="30">
+      <Grid x:Name="HeaderGrid" ColumnDefinitions="*,150,110,100,110,90" ClipToBounds="True" Height="{DynamicResource HeaderRowHeight}">
         <Button Grid.Column="0" x:Name="NameHeader" Classes="header" Tag="0" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="이름" />
         <Button Grid.Column="1" x:Name="ModifiedHeader" Classes="header" Tag="1" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="수정한 날짜" />
         <Button Grid.Column="2" x:Name="TypeHeader" Classes="header" Tag="2" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="유형" />

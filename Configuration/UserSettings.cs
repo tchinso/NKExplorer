@@ -18,6 +18,56 @@ public sealed class UserSettings
     public int ActiveTabIndex { get; set; }
 
     public WindowPlacement? Window { get; set; }
+
+    public bool AlwaysRunAsAdministrator { get; set; }
+
+    public bool EnableLongPaths { get; set; } = true;
+
+    public bool SingleClickOpen { get; set; }
+
+    public bool DoubleClickBackgroundUp { get; set; }
+
+    public int PreviewCacheSizeMB { get; set; } = 256;
+
+    public bool HighlightRecentFolders { get; set; } = true;
+
+    public bool SaveRecentOnExit { get; set; }
+
+    public int RecentLimit { get; set; } = 20;
+
+    public string? FontFamilyName { get; set; }
+
+    public int FontSize { get; set; } = 13;
+
+    public bool BoldFont { get; set; }
+
+    public int ListItemSpacing { get; set; } = 2;
+
+    public int TileItemSpacing { get; set; } = 8;
+
+    public int SidebarItemSpacing { get; set; }
+
+    public int TabSpacing { get; set; } = 2;
+
+    public string? TabBackground { get; set; }
+
+    public string? SidebarBackground { get; set; }
+
+    public string? ExplorerBackground { get; set; }
+
+    public string? NavigationBackground { get; set; }
+
+    public string? StatusBackground { get; set; }
+
+    public List<TabLayoutSettings> TabLayouts { get; set; } = [];
+}
+
+/// <summary>One tab's split panes, stored so a session restores every pane.</summary>
+public sealed class TabLayoutSettings
+{
+    public List<string> Paths { get; set; } = [];
+
+    public int ActivePaneIndex { get; set; }
 }
 
 /// <summary>Window position in screen coordinates and maximized state.</summary>

@@ -48,6 +48,12 @@ internal static class Program
                 ("Cancellation and directory errors", TestCancellationAndErrors),
                 ("Settings Unicode persistence and invalid JSON recovery", TestSettings),
                 ("Settings fallback across profile locations", TestSettingsFallback),
+                ("Preference model and recent history persistence", PreferencesTests.TestPreferencesAndHistory),
+                ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
+                ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
+                ("Administrator elevation decision", AdministratorLaunchTests.TestElevationDecision),
+                ("Administrator desktop shortcut", AdministratorLaunchTests.TestAdministratorShortcut),
+                ("Split workspace drop policy and layouts", SplitViewTests.TestDropPolicy),
                 ("Windows Shell copy, move and rename", TestShellFileOperations),
                 ("Windows Shell long-path copy capability", TestLongPathShellCopy),
                 ("Unicode image metadata and thumbnails", TestImageMetadataAndThumbnails),
@@ -118,16 +124,16 @@ internal static class Program
         var recent = new RecentDirectories();
         for (int index = 0; index < 25; index++)
             recent.Record(Path.Combine(sandbox, $"folder-{index:D2}"));
-        Check(recent.Items.Count == RecentDirectories.Capacity, "The recent list exceeded its limit.");
+        Check(recent.Items.Count == RecentDirectories.DefaultCapacity, "The recent list exceeded its limit.");
         Check(recent.Items[0] == Path.Combine(sandbox, "folder-24"), "The newest folder was not first.");
         Check(recent.Items[^1] == Path.Combine(sandbox, "folder-05"), "The oldest folders were not dropped.");
 
         recent.Record(Path.Combine(sandbox, "folder-10"));
-        Check(recent.Items.Count == RecentDirectories.Capacity && recent.Items[0] == Path.Combine(sandbox, "folder-10"),
+        Check(recent.Items.Count == RecentDirectories.DefaultCapacity && recent.Items[0] == Path.Combine(sandbox, "folder-10"),
             "Revisiting a folder did not move it to the front.");
 
         recent.Record(Path.Combine(sandbox, "folder-24") + Path.DirectorySeparatorChar);
-        Check(recent.Items.Count == RecentDirectories.Capacity &&
+        Check(recent.Items.Count == RecentDirectories.DefaultCapacity &&
             recent.Items[0] == ExplorerTab.NormalizePath(Path.Combine(sandbox, "folder-24")) &&
             recent.Items.Count(item => string.Equals(item, recent.Items[0], StringComparison.OrdinalIgnoreCase)) == 1,
             "A trailing separator created a duplicate recent entry.");
@@ -140,7 +146,7 @@ internal static class Program
         }
 
         recent.Record("   ");
-        Check(recent.Items.Count == RecentDirectories.Capacity, "A blank recent path was recorded.");
+        Check(recent.Items.Count == RecentDirectories.DefaultCapacity, "A blank recent path was recorded.");
         recent.Clear();
         Check(recent.Items.Count == 0, "Clearing the recent list left entries behind.");
         return Task.CompletedTask;
@@ -1683,6 +1689,10 @@ internal static class Program
                         Check(restoredWindow.RecentItems.Count == 1 &&
                             restoredWindow.RecentItems[0] == ExplorerTab.NormalizePath(favoriteDirectory),
                             "The window-scoped recent list was persisted or shared with another window.");
+                        await PathAndClickTests.RunClickBehaviorTests(sandbox);
+                        await AdministratorLaunchTests.RunShortcutDialogTest(sandbox);
+                        await PathAndClickTests.RunViewIntegrationTests(sandbox);
+                        await SplitViewTests.RunSplitViewUiTests(sandbox);
                     }
                     catch (Exception error)
                     {
@@ -2022,7 +2032,7 @@ internal static class Program
         return directory;
     }
 
-    private static void Check(bool condition, string message)
+    internal static void Check(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
     }

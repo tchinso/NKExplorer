@@ -12,6 +12,12 @@
           <SolidColorBrush x:Key="SubtlePressedBrush" Color="#DFE3EA" />
           <SolidColorBrush x:Key="AccentBrush" Color="#1A6FD4" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#E1EDFB" />
+          <SolidColorBrush x:Key="RecentFolderBrush" Color="#EEF6FE" />
+          <SolidColorBrush x:Key="TabAreaBackgroundBrush" Color="#FAFBFC" />
+          <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#FAFBFC" />
+          <SolidColorBrush x:Key="ExplorerBackgroundBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="NavigationBackgroundBrush" Color="#F5F6F8" />
+          <SolidColorBrush x:Key="StatusBackgroundBrush" Color="#FAFBFC" />
           <SolidColorBrush x:Key="TextPrimaryBrush" Color="#1D2330" />
           <SolidColorBrush x:Key="TextSecondaryBrush" Color="#6B7687" />
           <SolidColorBrush x:Key="HeaderBackgroundBrush" Color="#F1F3F6" />
@@ -31,6 +37,12 @@
           <SolidColorBrush x:Key="SubtlePressedBrush" Color="#313949" />
           <SolidColorBrush x:Key="AccentBrush" Color="#4E9EFA" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#253A56" />
+          <SolidColorBrush x:Key="RecentFolderBrush" Color="#223247" />
+          <SolidColorBrush x:Key="TabAreaBackgroundBrush" Color="#1B1F27" />
+          <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#1B1F27" />
+          <SolidColorBrush x:Key="ExplorerBackgroundBrush" Color="#1F232C" />
+          <SolidColorBrush x:Key="NavigationBackgroundBrush" Color="#16191F" />
+          <SolidColorBrush x:Key="StatusBackgroundBrush" Color="#1B1F27" />
           <SolidColorBrush x:Key="TextPrimaryBrush" Color="#E8ECF3" />
           <SolidColorBrush x:Key="TextSecondaryBrush" Color="#98A3B5" />
           <SolidColorBrush x:Key="HeaderBackgroundBrush" Color="#212632" />
@@ -42,6 +54,26 @@
           <SolidColorBrush x:Key="ListBoxItemBackgroundPressed" Color="#2F3646" />
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
+      <x:Double x:Key="AppFontSize">13</x:Double>
+      <x:Double x:Key="CellFontSize">12.5</x:Double>
+      <x:Double x:Key="HeaderFontSize">12</x:Double>
+      <x:Double x:Key="SectionFontSize">11.5</x:Double>
+      <x:Double x:Key="TileDetailFontSize">11</x:Double>
+      <x:Double x:Key="StatusFontSize">12</x:Double>
+      <FontWeight x:Key="ItemFontWeight">Normal</FontWeight>
+      <x:Double x:Key="ControlHeight">32</x:Double>
+      <x:Double x:Key="SearchInnerHeight">30</x:Double>
+      <x:Double x:Key="HeaderRowHeight">28</x:Double>
+      <x:Double x:Key="ListItemHeight">30</x:Double>
+      <x:Double x:Key="NavItemHeight">32</x:Double>
+      <x:Double x:Key="StatusBarHeight">28</x:Double>
+      <x:Double x:Key="TabBarHeight">42</x:Double>
+      <Thickness x:Key="ListItemMargin">4,1,4,1</Thickness>
+      <Thickness x:Key="SidebarItemMargin">0</Thickness>
+      <Thickness x:Key="TabItemMargin">0,4,2,0</Thickness>
+      <x:Double x:Key="TileItemWidth">132</x:Double>
+      <Thickness x:Key="TileItemMargin">4</Thickness>
+      <x:Double x:Key="TileItemCellWidth">140</x:Double>
     </ResourceDictionary>
   </Styles.Resources>
 
@@ -54,7 +86,7 @@
   <!-- Toolbar icon buttons -->
   <Style Selector="Button.icon">
     <Setter Property="Width" Value="34" />
-    <Setter Property="Height" Value="32" />
+    <Setter Property="Height" Value="{DynamicResource ControlHeight}" />
     <Setter Property="Padding" Value="0" />
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
@@ -108,25 +140,25 @@
 
   <!-- Address and search -->
   <Style Selector="TextBox.address">
-    <Setter Property="Height" Value="32" />
-    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Height" Value="{DynamicResource ControlHeight}" />
+    <Setter Property="MinHeight" Value="{DynamicResource ControlHeight}" />
     <Setter Property="CornerRadius" Value="6" />
     <Setter Property="Padding" Value="10,0" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="Background" Value="{DynamicResource ContentBackgroundBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="{DynamicResource AppFontSize}" />
     <Setter Property="Margin" Value="6,0" />
   </Style>
   <Style Selector="TextBox.search">
-    <Setter Property="Height" Value="32" />
-    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Height" Value="{DynamicResource SearchInnerHeight}" />
+    <Setter Property="MinHeight" Value="{DynamicResource SearchInnerHeight}" />
     <Setter Property="CornerRadius" Value="6" />
     <Setter Property="Padding" Value="8,0" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="Background" Value="{DynamicResource ContentBackgroundBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="{DynamicResource AppFontSize}" />
     <Setter Property="Width" Value="210" />
     <Setter Property="Margin" Value="6,0,0,0" />
   </Style>
@@ -137,8 +169,8 @@
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Padding" Value="10,0" />
     <Setter Property="CornerRadius" Value="0" />
-    <Setter Property="Height" Value="28" />
-    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Height" Value="{DynamicResource HeaderRowHeight}" />
+    <Setter Property="FontSize" Value="{DynamicResource HeaderFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="HorizontalContentAlignment" Value="Left" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -148,7 +180,7 @@
     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
   </Style>
   <Style Selector="TextBlock.headerText">
-    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontSize" Value="{DynamicResource HeaderFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
@@ -161,25 +193,37 @@
   <!-- File list -->
   <Style Selector="ListBoxItem">
     <Setter Property="Padding" Value="0" />
-    <Setter Property="Margin" Value="4,1" />
-    <Setter Property="MinHeight" Value="30" />
+    <Setter Property="Margin" Value="{DynamicResource ListItemMargin}" />
+    <Setter Property="MinHeight" Value="{DynamicResource ListItemHeight}" />
     <Setter Property="CornerRadius" Value="5" />
     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
   </Style>
   <Style Selector="TextBlock.fileName">
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="{DynamicResource AppFontSize}" />
+    <Setter Property="FontWeight" Value="{DynamicResource ItemFontWeight}" />
     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
   </Style>
+  <Style Selector="Border.detailsRow.recent">
+    <Setter Property="Background" Value="{DynamicResource RecentFolderBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="2,0,0,0" />
+  </Style>
+  <Style Selector="ListBoxItem:pointerover Border.detailsRow.recent">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBoxItem:selected Border.detailsRow.recent">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
   <Style Selector="TextBlock.cell">
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="VerticalAlignment" Value="Center" />
     <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     <Setter Property="Margin" Value="10,0,4,0" />
   </Style>
   <Style Selector="TextBlock.cellRight">
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="VerticalAlignment" Value="Center" />
     <Setter Property="TextAlignment" Value="Right" />
@@ -188,6 +232,8 @@
 
   <!-- Tiles -->
   <Style Selector="Border.tile">
+    <Setter Property="Width" Value="{DynamicResource TileItemWidth}" />
+    <Setter Property="Margin" Value="{DynamicResource TileItemMargin}" />
     <Setter Property="CornerRadius" Value="8" />
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="1" />
@@ -196,16 +242,21 @@
   <Style Selector="Border.tile:pointerover">
     <Setter Property="Background" Value="{DynamicResource SubtleHoverBrush}" />
   </Style>
+  <Style Selector="Border.tile.recent">
+    <Setter Property="Background" Value="{DynamicResource RecentFolderBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
   <Style Selector="Border.tile.selected">
     <Setter Property="Background" Value="{DynamicResource SelectedRowBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
   </Style>
   <Style Selector="TextBlock.tileName">
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
+    <Setter Property="FontWeight" Value="{DynamicResource ItemFontWeight}" />
     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
   </Style>
   <Style Selector="TextBlock.tileDetail">
-    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontSize" Value="{DynamicResource TileDetailFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
   </Style>
 
@@ -213,7 +264,7 @@
   <Style Selector="Border.tab">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="CornerRadius" Value="7,7,0,0" />
-    <Setter Property="Margin" Value="0,4,2,0" />
+    <Setter Property="Margin" Value="{DynamicResource TabItemMargin}" />
     <Setter Property="MinWidth" Value="120" />
     <Setter Property="MaxWidth" Value="220" />
     <Setter Property="BorderThickness" Value="0,2,0,0" />
@@ -231,7 +282,7 @@
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Padding" Value="12,6,4,6" />
     <Setter Property="CornerRadius" Value="0" />
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="HorizontalContentAlignment" Value="Left" />
@@ -269,7 +320,7 @@
 
   <!-- Sidebar -->
   <Style Selector="TextBlock.sectionHeader">
-    <Setter Property="FontSize" Value="11.5" />
+    <Setter Property="FontSize" Value="{DynamicResource SectionFontSize}" />
     <Setter Property="FontWeight" Value="SemiBold" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="Margin" Value="10,14,8,6" />
@@ -301,13 +352,14 @@
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Padding" Value="8,0" />
-    <Setter Property="Height" Value="32" />
+    <Setter Property="Height" Value="{DynamicResource NavItemHeight}" />
+    <Setter Property="Margin" Value="{DynamicResource SidebarItemMargin}" />
     <Setter Property="CornerRadius" Value="6" />
     <Setter Property="HorizontalAlignment" Value="Stretch" />
     <Setter Property="HorizontalContentAlignment" Value="Left" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
-    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
   </Style>
   <Style Selector="Button.navItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="{DynamicResource SubtleHoverBrush}" />
@@ -342,7 +394,7 @@
     <Setter Property="BorderThickness" Value="0,1,0,0" />
   </Style>
   <Style Selector="TextBlock.status">
-    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontSize" Value="{DynamicResource StatusFontSize}" />
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
     <Setter Property="VerticalAlignment" Value="Center" />
     <Setter Property="Margin" Value="14,0" />
@@ -352,18 +404,18 @@
     <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="6" />
-    <Setter Property="Height" Value="32" />
+    <Setter Property="Height" Value="{DynamicResource ControlHeight}" />
     <Setter Property="Margin" Value="6,0,0,0" />
     <Setter Property="Width" Value="220" />
   </Style>
   <Style Selector="Border.searchBox TextBox">
     <Setter Property="BorderThickness" Value="0" />
     <Setter Property="Background" Value="Transparent" />
-    <Setter Property="Height" Value="30" />
-    <Setter Property="MinHeight" Value="30" />
+    <Setter Property="Height" Value="{DynamicResource SearchInnerHeight}" />
+    <Setter Property="MinHeight" Value="{DynamicResource SearchInnerHeight}" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
     <Setter Property="Padding" Value="6,0" />
-    <Setter Property="FontSize" Value="13" />
+    <Setter Property="FontSize" Value="{DynamicResource AppFontSize}" />
     <Setter Property="MinWidth" Value="0" />
   </Style>
   <Style Selector="Border.searchBox Path">
@@ -401,5 +453,33 @@
   </Style>
   <Style Selector="ListBox.tiles ListBoxItem /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <!-- Split view pane chrome -->
+  <Style Selector="Border.paneHost">
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Border.paneHost.active">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="Border.paneHeader">
+    <Setter Property="Background" Value="{DynamicResource HeaderBackgroundBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
+    <Setter Property="BorderThickness" Value="0,0,0,1" />
+    <Setter Property="Padding" Value="8,3" />
+  </Style>
+  <Style Selector="TextBlock.panePath">
+    <Setter Property="FontSize" Value="{DynamicResource SectionFontSize}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+  </Style>
+  <Style Selector="Button.icon.selected /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+  </Style>
+  <Style Selector="Button.icon.selected Path">
+    <Setter Property="Stroke" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="GridSplitter.splitter">
+    <Setter Property="Background" Value="{DynamicResource PanelBorderBrush}" />
   </Style>
 </Styles>

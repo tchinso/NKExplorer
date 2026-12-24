@@ -18,6 +18,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     // recycled row cannot keep every visited image alive past the cache limit.
     private WeakReference<IImage>? image;
     private bool isSelected;
+    private bool isRecentFolder;
     private string resolution = string.Empty;
     private string duration = string.Empty;
     private int iconRequested;
@@ -93,6 +94,18 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     }
 
     public bool HasDetail => DetailText.Length > 0;
+
+    /// <summary>True when this directory is an exact entry of the recent-folder list.</summary>
+    public bool IsRecentFolder
+    {
+        get => isRecentFolder;
+        set
+        {
+            if (isRecentFolder == value) return;
+            isRecentFolder = value;
+            Raise(nameof(IsRecentFolder));
+        }
+    }
 
     /// <summary>Tile mode keeps its own selection so rows stay virtualized.</summary>
     public bool IsSelected

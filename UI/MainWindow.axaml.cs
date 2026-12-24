@@ -22,12 +22,15 @@ public sealed partial class MainWindow : Window
 {
     private readonly UserSettings settings;
     private readonly SettingsStore settingsStore;
-    private readonly List<ExplorerTab> tabs = [];
+    private readonly List<ExplorerWorkspace> workspaces = [];
     private readonly DispatcherTimer filterTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private ExplorerTab? filterTargetTab;
+    private string filterTargetText = string.Empty;
     private readonly RecentDirectories recentDirectories = new();
+    private readonly PreviewBitmapStore imageStore;
     private readonly DirectoryIndexCache indexCache = new(action => Dispatcher.UIThread.Post(action));
     private readonly string? initialPath;
-    private ExplorerTab? activeTab;
+    private ExplorerWorkspace? activeWorkspace;
     private StackPanel? recentPanel;
     private bool recentExpanded = true;
     private CancellationTokenSource? contextMenuCancellation;
@@ -37,6 +40,7 @@ public sealed partial class MainWindow : Window
     private bool openingExplorer;
     private bool closing;
     private bool settingsSaveWarningShown;
+    private bool recentSaveWarningShown;
     private Exception? settingsSaveFailure;
 
     public MainWindow() : this(null) { }
@@ -50,12 +54,22 @@ public sealed partial class MainWindow : Window
         this.settingsStore = settingsStore ?? new SettingsStore();
         InitializeComponent();
         settings = this.settingsStore.Load();
+        AppearanceResources.Apply(this, settings);
+        AppearanceResources.ApplyAreaBackgrounds(this, settings);
+        imageStore = new PreviewBitmapStore(settings.PreviewCacheSizeMB);
+        recentDirectories.SetLimit(settings.RecentLimit);
+        if (settings.SaveRecentOnExit) recentDirectories.Restore(this.settingsStore.LoadRecent());
         RestoreWindowPlacement();
         normalBounds = new PixelRect(Position.X, Position.Y, (int)(Width * RenderScale), (int)(Height * RenderScale));
         filterTimer.Tick += async (_, _) =>
         {
             filterTimer.Stop();
-            if (activeTab is { } tab) await tab.SetFilterAsync(FilterBox.Text ?? string.Empty);
+            // Apply the text to the view and string captured when typing began, so a
+            // focus change during the delay cannot leak the query into another pane.
+            ExplorerTab? target = filterTargetTab;
+            string text = filterTargetText;
+            filterTargetTab = null;
+            if (target is { IsDisposed: false }) await target.SetFilterAsync(text);
         };
         indexCache.StateChanged += OnIndexStateChanged;
         Opened += async (_, _) => await InitializeAsync();
@@ -87,7 +101,16 @@ public sealed partial class MainWindow : Window
             (int)Math.Round(ClientSize.Width * RenderScale), (int)Math.Round(ClientSize.Height * RenderScale));
     }
 
-    internal ExplorerTab? ActiveTab => activeTab;
+    internal ExplorerTab? ActiveTab => activeWorkspace?.ActivePane;
+
+    internal ExplorerWorkspace? ActiveWorkspace => activeWorkspace;
+
+    internal IReadOnlyList<ExplorerWorkspace> Workspaces => workspaces;
+
+    private IEnumerable<ExplorerTab> AllPanes => workspaces.SelectMany(workspace => workspace.Panes);
+
+    /// <summary>Exposes the in-memory preferences to the smoke tests only.</summary>
+    internal UserSettings SettingsForTests => settings;
 
     internal IReadOnlyList<string> RecentItems => recentDirectories.Items;
 
@@ -111,16 +134,27 @@ public sealed partial class MainWindow : Window
     {
         if (initialTabOpened) return;
         initialTabOpened = true;
-        if (initialPath is null && settings.OpenTabs.Count > 0)
+        if (initialPath is null && settings.TabLayouts.Count > 0)
+        {
+            foreach (TabLayoutSettings layout in settings.TabLayouts)
+            {
+                ExplorerWorkspace restored = CreateWorkspace();
+                restored.Restore(layout.Paths, layout.ActivePaneIndex);
+                workspaces.Add(restored);
+            }
+            RebuildTabStrip();
+            await ActivateWorkspaceAsync(workspaces[Math.Clamp(settings.ActiveTabIndex, 0, workspaces.Count - 1)]);
+        }
+        else if (initialPath is null && settings.OpenTabs.Count > 0)
         {
             foreach (string path in settings.OpenTabs)
             {
-                ExplorerTab restored = CreateTab();
-                restored.SetPendingPath(path);
-                tabs.Add(restored);
+                ExplorerWorkspace restored = CreateWorkspace();
+                restored.ActivePane.SetPendingPath(path);
+                workspaces.Add(restored);
             }
             RebuildTabStrip();
-            await ActivateTabAsync(tabs[Math.Clamp(settings.ActiveTabIndex, 0, tabs.Count - 1)]);
+            await ActivateWorkspaceAsync(workspaces[Math.Clamp(settings.ActiveTabIndex, 0, workspaces.Count - 1)]);
         }
         else
         {
@@ -132,38 +166,36 @@ public sealed partial class MainWindow : Window
             await failed.NavigateAsync(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
     }
 
-    private async Task<ExplorerTab> AddTabAsync(string? path)
+    internal async Task<ExplorerWorkspace> AddTabAsync(string? path)
     {
-        ExplorerTab tab = CreateTab();
-        tabs.Add(tab);
-        await ActivateTabAsync(tab);
-        await tab.NavigateAsync(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        return tab;
+        ExplorerWorkspace workspace = CreateWorkspace();
+        workspaces.Add(workspace);
+        await ActivateWorkspaceAsync(workspace);
+        await workspace.ActivePane.NavigateAsync(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        return workspace;
     }
 
-    private ExplorerTab CreateTab()
+    /// <summary>Creates one independently navigating pane and wires its window-level commands.</summary>
+    private ExplorerTab CreatePane()
     {
         var tab = new ExplorerTab(settings.ShowHiddenFiles, action => Dispatcher.UIThread.Post(action),
-            RenderScale, indexCache);
+            RenderScale, indexCache, path => settings.HighlightRecentFolders && recentDirectories.Contains(path),
+            settings.EnableLongPaths, imageStore);
         if (settings.UseTileView) tab.SetTileView(true);
+        tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
+        tab.Preview.SetTileCellWidth(124 + 2.0 * settings.TileItemSpacing);
         tab.StateChanged += OnTabStateChanged;
         tab.LocationChanged += OnTabLocationChanged;
         tab.ActivateSelection += async selected => await OpenSelectionAsync(selected);
         tab.ContextMenuRequested += ShowContextMenu;
-        tab.PathsDropped += async (source, request) =>
-        {
-            try
-            {
-                if (await ShellFileOperations.CopyAsync(request.Paths, request.Target, request.Move, Handle) && !source.IsDisposed)
-                    await source.ReloadAsync();
-            }
-            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException)
-            { ShowError("파일 작업을 완료할 수 없습니다.", exception); }
-        };
+        tab.PathsDropped += async (source, request) => await HandlePathsDroppedAsync(source, request);
         tab.DragRequested += async (_, request) => await StartDragAsync(request);
         tab.CommandRequested += async (source, command) =>
         {
-            if (!ReferenceEquals(source, ActiveTab)) await ActivateTabAsync(source);
+            ExplorerWorkspace? workspace = WorkspaceOf(source);
+            if (workspace is null) return;
+            if (!ReferenceEquals(workspace, activeWorkspace) || !ReferenceEquals(source, ActiveTab))
+                await ActivateWorkspaceAsync(workspace, source);
             switch (command)
             {
                 case ExplorerKeyCommand.Delete: await DeleteAsync(); break;
@@ -174,38 +206,94 @@ public sealed partial class MainWindow : Window
         return tab;
     }
 
-    private async Task ActivateTabAsync(ExplorerTab tab)
+    private ExplorerWorkspace? WorkspaceOf(ExplorerTab pane) =>
+        workspaces.FirstOrDefault(workspace => workspace.Panes.Contains(pane));
+
+    private ExplorerWorkspace CreateWorkspace()
     {
-        if (!tabs.Contains(tab)) return;
-        bool changed = !ReferenceEquals(activeTab, tab);
-        activeTab = tab;
-        if (changed || !ReferenceEquals(ContentHost.Content, tab.Preview)) ContentHost.Content = tab.Preview;
+        ExplorerWorkspace workspace = new(CreatePane);
+        workspace.Host = new SplitViewHost(workspace);
+        workspace.Changed += () => OnWorkspaceChanged(workspace);
+        workspace.PaneAdded += pane =>
+        {
+            if (ReferenceEquals(workspace, activeWorkspace)) _ = pane.LoadPendingAsync();
+        };
+        workspace.PaneDiscarded += pane =>
+        {
+            indexCache.CancelIfOwner(pane);
+            pane.StateChanged -= OnTabStateChanged;
+            pane.LocationChanged -= OnTabLocationChanged;
+        };
+        return workspace;
+    }
+
+    private void OnWorkspaceChanged(ExplorerWorkspace workspace)
+    {
+        if (!ReferenceEquals(workspace, activeWorkspace) || closing) return;
+        workspace.Host?.Refresh();
+        UpdateControls();
+        _ = workspace.ActivePane.LoadPendingAsync();
+    }
+
+    internal async Task ActivateWorkspaceAsync(ExplorerWorkspace workspace, ExplorerTab? pane = null)
+    {
+        if (!workspaces.Contains(workspace)) return;
+        bool changedWorkspace = !ReferenceEquals(activeWorkspace, workspace);
+        activeWorkspace = workspace;
+        if (pane is not null) workspace.Select(pane);
+        if (changedWorkspace || !ReferenceEquals(ContentHost.Content, workspace.Host)) ContentHost.Content = workspace.Host;
+        workspace.Host?.Refresh();
         RebuildTabStrip();
         UpdateControls();
-        await tab.LoadPendingAsync();
-        tab.FocusList();
+        await LoadWorkspacePanesAsync(workspace);
+        workspace.ActivePane.FocusList();
+    }
+
+    /// <summary>Loads pending panes in order, leaving the active pane last and never letting one failure block the others.</summary>
+    private static async Task LoadWorkspacePanesAsync(ExplorerWorkspace workspace)
+    {
+        ExplorerTab active = workspace.ActivePane;
+        foreach (ExplorerTab pane in workspace.Panes.ToArray())
+        {
+            if (ReferenceEquals(pane, active)) continue;
+            try { await pane.LoadPendingAsync(); }
+            catch (Exception) { /* each pane owns its error state */ }
+        }
+        try { await active.LoadPendingAsync(); }
+        catch (Exception) { /* the pane displays its own navigation error */ }
+    }
+
+    internal async Task SetSplitCountAsync(int count)
+    {
+        if (activeWorkspace is not { } workspace) return;
+        workspace.SetSplitCount(count);
+        await LoadWorkspacePanesAsync(workspace);
+        workspace.Host?.Refresh();
+        RebuildTabStrip();
+        UpdateControls();
     }
 
     private void RebuildTabStrip()
     {
         TabStrip.Children.Clear();
-        foreach (ExplorerTab tab in tabs.ToArray())
+        foreach (ExplorerWorkspace workspace in workspaces.ToArray())
         {
-            ExplorerTab captured = tab;
-            bool active = ReferenceEquals(tab, activeTab);
+            ExplorerWorkspace captured = workspace;
+            ExplorerTab tab = workspace.ActivePane;
+            bool active = ReferenceEquals(workspace, activeWorkspace);
             string title = TabTitle(tab);
             var border = new Border { Classes = { "tab" } };
             if (active) border.Classes.Add("active");
             ToolTip.SetTip(border, tab.CurrentPath ?? tab.PendingPath ?? string.Empty);
 
             var titleButton = new Button { Content = title, Classes = { "tabTitle" } };
-            titleButton.Click += async (_, _) => await ActivateTabAsync(captured);
+            titleButton.Click += async (_, _) => await ActivateWorkspaceAsync(captured);
             titleButton.PointerPressed += async (_, e) =>
             {
                 if (e.GetCurrentPoint(titleButton).Properties.IsMiddleButtonPressed)
                 {
                     e.Handled = true;
-                    await CloseTabAsync(captured);
+                    await CloseWorkspaceAsync(captured);
                 }
             };
             var close = new Button
@@ -214,7 +302,7 @@ public sealed partial class MainWindow : Window
                 Content = new ShapePath { Data = Geometry.Parse("M6 6l12 12M18 6 6 18") },
                 IsTabStop = false
             };
-            close.Click += async (_, _) => await CloseTabAsync(captured);
+            close.Click += async (_, _) => await CloseWorkspaceAsync(captured);
 
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
             row.Children.Add(titleButton);
@@ -223,9 +311,6 @@ public sealed partial class MainWindow : Window
             border.Child = row;
             TabStrip.Children.Add(border);
         }
-        var add = new Button { Classes = { "icon" }, Content = new ShapePath { Data = Geometry.Parse("M12 5v14M5 12h14") }, Width = 28, Height = 28 };
-        add.Click += async (_, _) => await AddTabAsync(ActiveTab?.CurrentPath);
-        TabStrip.Children.Add(add);
     }
 
     private static string TabTitle(ExplorerTab tab) =>
@@ -238,45 +323,52 @@ public sealed partial class MainWindow : Window
         foreach (Control control in TabStrip.Children)
         {
             if (control is not Border border || border.Child is not Grid grid || grid.Children.Count == 0 || grid.Children[0] is not Button title) continue;
-            if (index >= tabs.Count) break;
-            ExplorerTab tab = tabs[index++];
-            title.Content = TabTitle(tab);
-            control.Classes.Set("active", ReferenceEquals(tab, activeTab));
+            if (index >= workspaces.Count) break;
+            ExplorerWorkspace workspace = workspaces[index++];
+            title.Content = TabTitle(workspace.ActivePane);
+            control.Classes.Set("active", ReferenceEquals(workspace, activeWorkspace));
         }
     }
 
-    private async Task CloseTabAsync(ExplorerTab tab)
+    internal async Task CloseWorkspaceAsync(ExplorerWorkspace workspace)
     {
-        if (!tabs.Contains(tab)) return;
-        if (tabs.Count == 1) { Close(); return; }
-        int index = tabs.IndexOf(tab);
-        tabs.Remove(tab);
-        indexCache.CancelIfOwner(tab);
-        tab.StateChanged -= OnTabStateChanged;
-        tab.LocationChanged -= OnTabLocationChanged;
-        if (ReferenceEquals(ContentHost.Content, tab.Preview)) ContentHost.Content = null;
-        tab.Dispose();
-        ExplorerTab next = tabs[Math.Clamp(index, 0, tabs.Count - 1)];
-        activeTab = null;
-        await ActivateTabAsync(next);
+        if (!workspaces.Contains(workspace)) return;
+        if (workspaces.Count == 1) { Close(); return; }
+        int index = workspaces.IndexOf(workspace);
+        bool wasActive = ReferenceEquals(workspace, activeWorkspace);
+        workspaces.Remove(workspace);
+        if (ReferenceEquals(ContentHost.Content, workspace.Host)) ContentHost.Content = null;
+        workspace.Dispose();
+        if (wasActive)
+        {
+            activeWorkspace = null;
+            ExplorerWorkspace next = workspaces[Math.Clamp(index, 0, workspaces.Count - 1)];
+            await ActivateWorkspaceAsync(next);
+        }
+        else
+        {
+            RebuildTabStrip();
+            UpdateControls();
+        }
     }
 
     private async Task CloseCurrentTabAsync()
     {
-        if (ActiveTab is { } tab) await CloseTabAsync(tab);
+        if (activeWorkspace is { } workspace) await CloseWorkspaceAsync(workspace);
     }
 
     private void OnTabStateChanged(ExplorerTab tab)
     {
         if (ReferenceEquals(tab, ActiveTab)) UpdateControls();
+        else if (activeWorkspace is { } workspace && workspace.Panes.Contains(tab)) workspace.Host?.Refresh();
     }
 
     private void SetTileView(bool enabled)
     {
         settings.UseTileView = enabled;
-        foreach (ExplorerTab tab in tabs) tab.SetTileView(enabled);
+        foreach (ExplorerTab tab in AllPanes.ToArray()) tab.SetTileView(enabled);
         UpdateViewToggle();
-        foreach (ExplorerTab tab in tabs) tab.Preview.RefreshIcons();
+        foreach (ExplorerTab tab in AllPanes.ToArray()) tab.Preview.RefreshIcons();
         UpdateControls();
         SaveSettings();
     }
@@ -323,6 +415,17 @@ public sealed partial class MainWindow : Window
             $"{tab.SortColumn switch { 1 => "수정한 날짜", 2 => "유형", 3 => "크기", 4 => "해상도", 5 => "재생 시간", _ => "이름" }} 기준 {(tab.SortDescending ? "내림차순" : "오름차순")}" +
             (tab.IsTileView ? "  ·  타일" : "  ·  목록");
         RefreshTabTitles();
+        UpdateSplitButtons();
+    }
+
+    /// <summary>Highlights how many panes the active workspace currently shows.</summary>
+    private void UpdateSplitButtons()
+    {
+        int count = activeWorkspace?.Panes.Count ?? 1;
+        Split1Button.Classes.Set("selected", count == 1);
+        Split2Button.Classes.Set("selected", count == 2);
+        Split3Button.Classes.Set("selected", count == 3);
+        Split4Button.Classes.Set("selected", count == 4);
     }
 
     /// <summary>Composes the item count with the state of the session's explicit index.</summary>
@@ -472,6 +575,8 @@ public sealed partial class MainWindow : Window
         indexCache.CancelIfOwner(tab);
         recentDirectories.Record(path);
         RebuildRecent();
+        foreach (ExplorerTab open in AllPanes.ToArray()) open.RefreshRecentHighlights();
+        if (activeWorkspace is { } workspace && workspace.Panes.Contains(tab)) workspace.Host?.Refresh();
     }
 
     private void OnIndexStateChanged()
@@ -577,7 +682,8 @@ public sealed partial class MainWindow : Window
     private void ShowContextMenu(ExplorerTab tab, ExplorerContextRequest request)
     {
         if (tab.CurrentPath is null) return;
-        string[] selection = tab.SelectedEntries().Select(entry => entry.FullPath).ToArray();
+        IReadOnlyList<FileEntry> selectedEntries = tab.SelectedEntries();
+        string[] selection = selectedEntries.Select(entry => entry.FullPath).ToArray();
         if (!request.Background && selection.Length > 1 && HasDifferentParents(selection))
         {
             // The Windows shell menu can only host siblings; tell the user instead
@@ -585,6 +691,10 @@ public sealed partial class MainWindow : Window
             Dialogs.Warn(this, "NKExplorer", "같은 폴더에 있는 항목만 함께 선택할 수 있습니다.");
             return;
         }
+
+        ExplorerWorkspace? workspace = WorkspaceOf(tab);
+        IReadOnlyList<ShellContextAppCommand>? appCommands =
+            BuildFolderOpenCommands(workspace, tab, request.Background, selectedEntries);
 
         CancellationTokenSource cancellation = BeginContextMenuRequest();
         try
@@ -594,9 +704,48 @@ public sealed partial class MainWindow : Window
                     settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
             else
                 ShellContextMenu.Show(this, selection,
-                    request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
+                    request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token,
+                    appCommands);
         }
         catch (Exception exception) { ShowError("메뉴를 열 수 없습니다.", exception); }
+    }
+
+    /// <summary>
+    /// App commands exist only when a split workspace has exactly one selected
+    /// folder and the request is on that item, never for the background, files,
+    /// multiple items or a single view. The target workspace and folder are
+    /// captured now so a later focus change cannot redirect the command.
+    /// </summary>
+    internal IReadOnlyList<ShellContextAppCommand>? BuildFolderOpenCommands(ExplorerWorkspace? workspace,
+        ExplorerTab tab, bool background, IReadOnlyList<FileEntry> selectedEntries)
+    {
+        if (workspace is not { IsSplit: true } || background || selectedEntries.Count != 1 ||
+            !selectedEntries[0].IsDirectory || !workspace.Panes.Contains(tab)) return null;
+        string folder = selectedEntries[0].FullPath;
+        return
+        [
+            new ShellContextAppCommand("왼쪽 뷰에서 열기",
+                () => _ = OpenFolderInPaneAsync(workspace, tab, folder, openInLeft: true)),
+            new ShellContextAppCommand("오른쪽 뷰에서 열기",
+                () => _ = OpenFolderInPaneAsync(workspace, tab, folder, openInLeft: false))
+        ];
+    }
+
+    /// <summary>Opens a folder in the left or right target pane captured when the menu was shown.</summary>
+    internal async Task OpenFolderInPaneAsync(ExplorerWorkspace workspace, ExplorerTab source, string folder, bool openInLeft)
+    {
+        if (!workspaces.Contains(workspace) || !workspace.Panes.Contains(source) || source.IsDisposed) return;
+        ExplorerTab? target = workspace.TargetForOpen(openInLeft, source);
+        if (target is null || target.IsDisposed) return;
+        if (!ReferenceEquals(workspace, activeWorkspace))
+            await ActivateWorkspaceAsync(workspace, target);
+        else
+            workspace.Select(target);
+        if (target.IsDisposed || !workspaces.Contains(workspace)) return;
+        if (!ReferenceEquals(workspace, activeWorkspace))
+            await ActivateWorkspaceAsync(workspace, target);
+        await target.NavigateAsync(folder);
+        if (!target.IsDisposed) target.FocusList();
     }
 
     private static bool HasDifferentParents(IReadOnlyList<string> paths)
@@ -695,7 +844,8 @@ public sealed partial class MainWindow : Window
         ExplorerTab? tab = ActiveTab;
         string[] paths = tab?.SelectedEntries().Select(entry => entry.FullPath).ToArray() ?? [];
         if (paths.Length == 0) return;
-        if (!Dialogs.Confirm(this, "삭제", $"선택한 {paths.Length:N0}개 항목을 삭제하시겠습니까?")) return;
+        if (!await Dialogs.ConfirmAsync(this, "삭제", $"선택한 {paths.Length:N0}개 항목을 삭제하시겠습니까?")) return;
+        if (tab is not { IsDisposed: false } || !tab.SelectedEntries().Select(entry => entry.FullPath).SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
         try
         {
             if (await ShellFileOperations.DeleteAsync(paths, Handle) && tab is { IsDisposed: false })
@@ -711,7 +861,8 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<FileEntry>? selected = tab?.SelectedEntries();
         if (selected?.Count != 1) return;
         FileEntry entry = selected[0];
-        string? name = Dialogs.Prompt(this, "이름 바꾸기", entry.Name);
+        string? name = await Dialogs.PromptAsync(this, "이름 바꾸기", entry.Name);
+        if (tab is not { IsDisposed: false } || !tab.SelectedEntries().Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))) return;
         if (name is null || name == entry.Name) return;
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -738,7 +889,8 @@ public sealed partial class MainWindow : Window
                 {
                     string name = number == 1 ? "새 폴더" : $"새 폴더 ({number})";
                     string path = Path.Combine(parent, name);
-                    if (CreateDirectory(path, IntPtr.Zero)) return;
+                    string nativePath = PathPolicy.IsLongPath(path) ? PathPolicy.ToExtendedPath(path) : path;
+                    if (CreateDirectory(nativePath, IntPtr.Zero)) return;
                     int error = Marshal.GetLastWin32Error();
                     if (error != 183) throw new System.ComponentModel.Win32Exception(error);
                 }
@@ -773,6 +925,8 @@ public sealed partial class MainWindow : Window
     private void OnFilterTextChanged(object? sender, TextChangedEventArgs e)
     {
         if (syncingControls) return;
+        filterTargetTab = ActiveTab;
+        filterTargetText = FilterBox.Text ?? string.Empty;
         filterTimer.Stop();
         filterTimer.Start();
     }
@@ -831,6 +985,8 @@ public sealed partial class MainWindow : Window
                 e.Handled = true; await DeleteAsync(); break;
             case Key.F2 when e.KeyModifiers == KeyModifiers.None && e.Source is not ExplorerView:
                 e.Handled = true; await RenameAsync(); break;
+            case Key.OemComma when e.KeyModifiers == KeyModifiers.Control:
+                e.Handled = true; await OpenSettingsAsync(); break;
         }
     }
 
@@ -852,7 +1008,7 @@ public sealed partial class MainWindow : Window
     {
         settings.ShowHiddenFiles = !settings.ShowHiddenFiles;
         UpdateHiddenMenu();
-        foreach (ExplorerTab tab in tabs.ToArray()) await tab.SetShowHiddenAsync(settings.ShowHiddenFiles);
+        foreach (ExplorerTab tab in AllPanes.ToArray()) await tab.SetShowHiddenAsync(settings.ShowHiddenFiles);
         SaveSettings();
     }
     private async void OnBack(object? sender, RoutedEventArgs e) { if (ActiveTab is { } tab) await tab.GoBackAsync(); }
@@ -861,6 +1017,77 @@ public sealed partial class MainWindow : Window
     private void OnFocusAddress(object? sender, RoutedEventArgs e) => FocusAddress();
     private void OnToggleFavorite(object? sender, RoutedEventArgs e) => ToggleFavorite();
     private void OnToggleView(object? sender, RoutedEventArgs e) => SetTileView(!settings.UseTileView);
+
+    private async void OnSettings(object? sender, RoutedEventArgs e) => await OpenSettingsAsync();
+
+    /// <summary>Shows the tabbed preferences dialog and applies an accepted copy.</summary>
+    internal async Task OpenSettingsAsync()
+    {
+        var dialog = new SettingsWindow(settings);
+        UserSettings? result = await dialog.ShowDialog<UserSettings?>(this);
+        if (result is null) return;
+        bool savedRecentBefore = settings.SaveRecentOnExit;
+        CopyEditableSettings(result, settings);
+        await ApplySettingsAsync();
+        if (savedRecentBefore && !settings.SaveRecentOnExit)
+        {
+            // Turning the option off removes the stored history instead of letting
+            // a later re-enable resurrect folders the user asked not to keep.
+            try { settingsStore.SaveRecent([]); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            { ShowError("최근 기록을 지울 수 없습니다.", exception); }
+        }
+        SaveSettings();
+    }
+
+    private static void CopyEditableSettings(UserSettings from, UserSettings to)
+    {
+        to.ShowHiddenFiles = from.ShowHiddenFiles;
+        to.UseTileView = from.UseTileView;
+        to.AlwaysRunAsAdministrator = from.AlwaysRunAsAdministrator;
+        to.EnableLongPaths = from.EnableLongPaths;
+        to.SingleClickOpen = from.SingleClickOpen;
+        to.DoubleClickBackgroundUp = from.DoubleClickBackgroundUp;
+        to.PreviewCacheSizeMB = from.PreviewCacheSizeMB;
+        to.HighlightRecentFolders = from.HighlightRecentFolders;
+        to.SaveRecentOnExit = from.SaveRecentOnExit;
+        to.RecentLimit = from.RecentLimit;
+        to.FontFamilyName = from.FontFamilyName;
+        to.FontSize = from.FontSize;
+        to.BoldFont = from.BoldFont;
+        to.ListItemSpacing = from.ListItemSpacing;
+        to.TileItemSpacing = from.TileItemSpacing;
+        to.SidebarItemSpacing = from.SidebarItemSpacing;
+        to.TabSpacing = from.TabSpacing;
+        to.TabBackground = from.TabBackground;
+        to.SidebarBackground = from.SidebarBackground;
+        to.ExplorerBackground = from.ExplorerBackground;
+        to.NavigationBackground = from.NavigationBackground;
+        to.StatusBackground = from.StatusBackground;
+    }
+
+    /// <summary>Reapplies appearance, spacing, cache and click preferences to every open view.</summary>
+    internal async Task ApplySettingsAsync()
+    {
+        AppearanceResources.Apply(this, settings);
+        AppearanceResources.ApplyAreaBackgrounds(this, settings);
+        imageStore.SetBudget(settings.PreviewCacheSizeMB);
+        recentDirectories.SetLimit(settings.RecentLimit);
+        RebuildRecent();
+        UpdateHiddenMenu();
+        UpdateViewToggle();
+        foreach (ExplorerTab tab in AllPanes.ToArray())
+        {
+            tab.LongPathsEnabled = settings.EnableLongPaths;
+            tab.SetTileView(settings.UseTileView);
+            await tab.SetShowHiddenAsync(settings.ShowHiddenFiles);
+            tab.RefreshRecentHighlights();
+            tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
+            tab.Preview.SetTileCellWidth(124 + 2.0 * settings.TileItemSpacing);
+        }
+        foreach (ExplorerWorkspace workspace in workspaces.ToArray()) workspace.Host?.Refresh();
+        UpdateControls();
+    }
 
     /// <summary>
     /// Launches Windows Explorer for the confirmed folder. Explorer delegates to an
@@ -896,9 +1123,18 @@ public sealed partial class MainWindow : Window
         if (closing) return;
         if (timedOut)
             Dialogs.Warn(this, "NKExplorer", "Windows 탐색기 응답이 지연되고 있습니다.");
+        else if (failure is not null && IsAccessDenied(failure))
+            Dialogs.Warn(this, "NKExplorer",
+                "윈도우 기본 탐색기로 열기 권한이 거부되었습니다.\n\n설정 > 일반에서 '항상 관리자 권한으로 실행'을 켜면 다음 실행부터 관리자 권한으로 NKExplorer를 시작합니다.");
         else if (failure is not null)
             ShowError("윈도우 기본 탐색기로 열 수 없습니다.", failure);
     }
+
+    /// <summary>Only a real access-denied failure points at the administrator preference.</summary>
+    private static bool IsAccessDenied(Exception failure) =>
+        failure is UnauthorizedAccessException ||
+        failure is Win32Exception { NativeErrorCode: 5 } ||
+        failure is COMException { HResult: unchecked((int)0x80070005) };
 
     private void OnIndex(object? sender, RoutedEventArgs e)
     {
@@ -949,9 +1185,35 @@ public sealed partial class MainWindow : Window
         if (closing) return;
         if (WindowState == WindowState.Normal) CaptureNormalBounds();
         settings.LastLocation = ActiveTab?.CurrentPath ?? settings.LastLocation;
-        List<ExplorerTab> openTabs = tabs.Where(tab => tab.CurrentPath is not null || tab.PendingPath is not null).ToList();
-        settings.OpenTabs = openTabs.Select(tab => tab.CurrentPath ?? tab.PendingPath!).ToList();
-        settings.ActiveTabIndex = Math.Max(0, openTabs.IndexOf(ActiveTab!));
+
+        // Save each tab's panes and active pane for split restore. OpenTabs keeps
+        // one representative path per tab so older versions can still open it.
+        var savedTabs = new List<(List<string> Paths, int ActivePane)>();
+        int activeTabIndex = 0;
+        foreach (ExplorerWorkspace workspace in workspaces)
+        {
+            var paths = new List<string>();
+            int activePane = 0;
+            ExplorerTab active = workspace.ActivePane;
+            for (int index = 0; index < workspace.Panes.Count; index++)
+            {
+                ExplorerTab pane = workspace.Panes[index];
+                string? path = pane.CurrentPath ?? pane.PendingPath;
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                if (ReferenceEquals(pane, active)) activePane = paths.Count;
+                paths.Add(path);
+            }
+            if (paths.Count == 0) continue;
+            if (ReferenceEquals(workspace, activeWorkspace)) activeTabIndex = savedTabs.Count;
+            savedTabs.Add((paths, Math.Clamp(activePane, 0, paths.Count - 1)));
+        }
+        settings.OpenTabs = savedTabs.Select(tab => tab.Paths[tab.ActivePane]).ToList();
+        settings.ActiveTabIndex = Math.Clamp(activeTabIndex, 0, Math.Max(0, savedTabs.Count - 1));
+        settings.TabLayouts = savedTabs.Select(tab => new TabLayoutSettings
+        {
+            Paths = tab.Paths,
+            ActivePaneIndex = tab.ActivePane
+        }).ToList();
         settings.Window = new WindowPlacement
         {
             X = normalBounds.X,
@@ -961,6 +1223,22 @@ public sealed partial class MainWindow : Window
             Maximized = WindowState == WindowState.Maximized
         };
         SaveSettings();
+        if (settings.SaveRecentOnExit) SaveRecent();
+    }
+
+    private void SaveRecent()
+    {
+        try
+        {
+            settingsStore.SaveRecent(recentDirectories.Items);
+            recentSaveWarningShown = false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            if (recentSaveWarningShown) return;
+            recentSaveWarningShown = true;
+            Dialogs.Warn(this, "NKExplorer", "최근 기록을 저장할 수 없습니다. 변경 사항은 현재 실행 중에만 유지됩니다.");
+        }
     }
 
     private void Cleanup()
@@ -968,17 +1246,44 @@ public sealed partial class MainWindow : Window
         closing = true;
         CancelContextMenu();
         filterTimer.Stop();
-        foreach (ExplorerTab tab in tabs.ToArray())
-        {
-            tab.StateChanged -= OnTabStateChanged;
-            tab.LocationChanged -= OnTabLocationChanged;
-            tab.Dispose();
-        }
-        tabs.Clear();
-        activeTab = null;
+        filterTargetTab = null;
+        foreach (ExplorerWorkspace workspace in workspaces.ToArray()) workspace.Dispose();
+        workspaces.Clear();
+        activeWorkspace = null;
         ContentHost.Content = null;
         indexCache.StateChanged -= OnIndexStateChanged;
         indexCache.Dispose();
+        imageStore.Dispose();
+    }
+
+    private async void OnSplitClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out int count))
+            await SetSplitCountAsync(count);
+    }
+
+    /// <summary>Copies or moves dropped paths once, then refreshes every live view that shows either side.</summary>
+    private async Task HandlePathsDroppedAsync(ExplorerTab source, ExplorerDropRequest request)
+    {
+        try
+        {
+            bool completed = await ShellFileOperations.CopyAsync(request.Paths, request.Target, request.Move, Handle);
+            if (!completed && !source.IsDisposed && source.CurrentPath is { } sourcePath)
+                indexCache.InvalidatePointInTime(sourcePath);
+            foreach (ExplorerTab pane in AllPanes.ToArray())
+            {
+                if (pane.IsDisposed || pane.CurrentPath is not { } current) continue;
+                bool showsTarget = string.Equals(current, request.Target, StringComparison.OrdinalIgnoreCase);
+                bool showsSource = ReferenceEquals(pane, source) || request.Paths.Any(path =>
+                    string.Equals(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path)), current, StringComparison.OrdinalIgnoreCase));
+                if (!showsTarget && !showsSource) continue;
+                indexCache.InvalidatePointInTime(current);
+                await pane.ReloadAsync();
+            }
+        }
+        catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        { ShowError("파일 작업을 완료할 수 없습니다.", exception); }
     }
 
     private void ShowError(string message, Exception exception) =>

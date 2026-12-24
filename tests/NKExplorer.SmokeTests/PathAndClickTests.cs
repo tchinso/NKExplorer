@@ -1,0 +1,356 @@
+using Avalonia.Controls;
+using Avalonia.Threading;
+using NKExplorer.Configuration;
+using NKExplorer.Core;
+using NKExplorer.FileOperations;
+using NKExplorer.UI;
+using static NKExplorer.SmokeTests.Program;
+
+namespace NKExplorer.SmokeTests;
+
+/// <summary>Long-path policy, managed long-path file operations and click-decision tests.</summary>
+internal static class PathAndClickTests
+{
+    internal static Task TestLongPathPolicyAndOperations(string sandbox)
+    {
+        // 259/260/261 boundary: reaching the legacy limit requires the setting.
+        Check(!PathPolicy.IsLongPath(new string('a', 259)), "A 259-character path was treated as long.");
+        Check(PathPolicy.IsLongPath(new string('a', 260)), "A 260-character path was not treated as long.");
+        Check(PathPolicy.IsLongPath(new string('a', 261)), "A 261-character path was not treated as long.");
+
+        string normal = PathPolicy.Normalize(@"\\?\C:\folder\sub\");
+        Check(normal == @"C:\folder\sub", $"An extended drive path was not normalized: {normal}");
+        string unc = PathPolicy.Normalize(@"\\?\UNC\server\share\dir");
+        Check(unc == @"\\server\share\dir", $"An extended UNC path was not normalized: {unc}");
+        Check(PathPolicy.Normalize(@"\\server\share\dir\") == @"\\server\share\dir", "A UNC path kept its trailing separator.");
+        bool deviceRejected = false;
+        try { PathPolicy.Normalize(@"\\.\C:\temp"); } catch (ArgumentException) { deviceRejected = true; }
+        Check(deviceRejected, "A device-namespace path was accepted as a folder.");
+        bool volumeRejected = false;
+        try { PathPolicy.Normalize(@"\\?\Volume{00000000-0000-0000-0000-000000000000}\"); } catch (ArgumentException) { volumeRejected = true; }
+        Check(volumeRejected, "A volume GUID path was accepted as a folder.");
+        Check(PathPolicy.ToExtendedPath(@"C:\a\b") == @"\\?\C:\a\b", "Drive extended-path conversion changed.");
+        Check(PathPolicy.ToExtendedPath(@"\\server\share\a") == @"\\?\UNC\server\share\a", "UNC extended-path conversion changed.");
+        Check(PathPolicy.ToExtendedPath(@"\\?\C:\a") == @"\\?\C:\a", "An already extended path was prefixed twice.");
+        Check(PathPolicy.Parent(PathPolicy.Normalize(normal)) == @"C:\folder", "Parent of a normalized folder is wrong.");
+        Check(PathPolicy.Parent(@"C:\") is null && PathPolicy.Parent(@"\\server\share") is null, "A root reported a parent.");
+        Check(PathPolicy.SameVolume(@"C:\a", @"c:\b") && !PathPolicy.SameVolume(@"C:\a", @"D:\b") &&
+            PathPolicy.SameVolume(@"\\server\share\a", @"\\SERVER\share\b") &&
+            !PathPolicy.SameVolume(@"\\server\share\a", @"\\server\other\b"), "Volume comparison is wrong.");
+        Check(PathPolicy.IsUnderOrEqual(@"C:\foo\bar", @"C:\foo") && !PathPolicy.IsUnderOrEqual(@"C:\foobar", @"C:\foo") &&
+            PathPolicy.IsUnderOrEqual(@"C:\foo", @"C:\foo"), "Path containment confused name prefixes.");
+
+        // Long Unicode and emoji folders: create, list, copy, collide, move and rename.
+        string root = Path.Combine(sandbox, "long-path-한글-🐱");
+        string deep = root;
+        for (int level = 0; level < 6; level++)
+            deep = Path.Combine(deep, $"단계-{level}-가나다라마바사-아자차카타파하-" + new string('x', 20));
+        Check(deep.Length > 260, "The long-path fixture did not exceed 260 characters.");
+        Check(LongPathFileOperations.CreateDirectory(deep), "Creating a long directory failed.");
+        Check(!LongPathFileOperations.CreateDirectory(deep), "Creating an existing long directory reported success.");
+        string filePath = Path.Combine(deep, "파일-日本語-🚀.txt");
+        File.WriteAllText(PathPolicy.ToExtendedPath(filePath), "long contents");
+
+        var listing = new DirectoryListingService();
+        List<FileEntry> entries = listing.ListAsync(deep).GetAwaiter().GetResult();
+        Check(entries.Count == 1 && entries[0].Name == "파일-日本語-🚀.txt", "A long Unicode directory was not listed.");
+        Check(entries[0].FullPath == filePath && !entries[0].FullPath.StartsWith(@"\\?\", StringComparison.Ordinal),
+            "Listed long paths were not ordinary drive paths.");
+
+        string destination = Path.Combine(deep, "대상");
+        Directory.CreateDirectory(PathPolicy.ToExtendedPath(destination));
+        Check(LongPathFileOperations.CopyOrMove(new[] { filePath }, destination, move: false), "Long-path copy failed.");
+        string copied = Path.Combine(destination, "파일-日本語-🚀.txt");
+        Check(File.Exists(PathPolicy.ToExtendedPath(copied)) && File.Exists(PathPolicy.ToExtendedPath(filePath)),
+            "Long-path copy did not keep the source or create the copy.");
+        Check(LongPathFileOperations.CopyOrMove(new[] { filePath }, destination, move: false), "Second long-path copy failed.");
+        Check(File.Exists(PathPolicy.ToExtendedPath(Path.Combine(destination, "파일-日本語-🚀 (1).txt"))),
+            "A colliding long-path copy did not choose a unique name.");
+        Check(File.ReadAllText(PathPolicy.ToExtendedPath(filePath)) == "long contents", "A colliding copy overwrote the source.");
+
+        Check(LongPathFileOperations.Rename(copied, "이름바꾼-파일.txt"), "Long-path rename failed.");
+        string renamed = Path.Combine(destination, "이름바꾼-파일.txt");
+        Check(!File.Exists(PathPolicy.ToExtendedPath(copied)) && File.Exists(PathPolicy.ToExtendedPath(renamed)),
+            "Long-path rename left the old name behind.");
+
+        string moveTarget = Path.Combine(deep, "이동대상");
+        Directory.CreateDirectory(PathPolicy.ToExtendedPath(moveTarget));
+        Check(LongPathFileOperations.CopyOrMove(new[] { renamed }, moveTarget, move: true), "Long-path move failed.");
+        Check(!File.Exists(PathPolicy.ToExtendedPath(renamed)) &&
+            File.Exists(PathPolicy.ToExtendedPath(Path.Combine(moveTarget, "이름바꾼-파일.txt"))),
+            "Same-volume long-path move did not move the file.");
+
+        string folderSource = Path.Combine(deep, "복사할폴더");
+        Directory.CreateDirectory(PathPolicy.ToExtendedPath(folderSource));
+        File.WriteAllText(PathPolicy.ToExtendedPath(Path.Combine(folderSource, "안쪽.txt")), "deep");
+        Check(LongPathFileOperations.CopyOrMove(new[] { folderSource }, destination, move: false), "Long folder copy failed.");
+        Check(File.Exists(PathPolicy.ToExtendedPath(Path.Combine(destination, "복사할폴더", "안쪽.txt"))),
+            "A recursive long-path folder copy lost a nested file.");
+
+        bool selfCopyRejected = false;
+        try { LongPathFileOperations.CopyOrMove(new[] { folderSource }, folderSource, move: false); }
+        catch (IOException) { selfCopyRejected = true; }
+        Check(selfCopyRejected, "Copying a long folder into itself was not rejected.");
+
+        string existing = Path.Combine(destination, "기존.txt");
+        string fresh = Path.Combine(destination, "새.txt");
+        File.WriteAllText(PathPolicy.ToExtendedPath(existing), "a");
+        File.WriteAllText(PathPolicy.ToExtendedPath(fresh), "b");
+        bool overwriteRejected = false;
+        try { LongPathFileOperations.Rename(fresh, "기존.txt"); }
+        catch (IOException) { overwriteRejected = true; }
+        Check(overwriteRejected && File.ReadAllText(PathPolicy.ToExtendedPath(existing)) == "a",
+            "Long-path rename overwrote an existing file.");
+        Check(File.ReadAllText(PathPolicy.ToExtendedPath(Path.Combine(destination, "복사할폴더", "안쪽.txt"))) == "deep",
+            "Copying into the source folder damaged the source.");
+        return Task.CompletedTask;
+    }
+
+    internal static async Task RunClickBehaviorTests(string sandbox)
+    {
+        string directory = Path.Combine(sandbox, "click-behaviour");
+        Directory.CreateDirectory(directory);
+        var cache = new PreviewImageCache(1);
+        Window? window = null;
+        ExplorerTab? policyTab = null;
+        try
+        {
+            var entry = new FileEntry("file.txt", Path.Combine(directory, "file.txt"), false, 4, DateTimeOffset.Now, FileAttributes.Normal);
+            var preview = new EntryPreview(entry, cache);
+            var view = new ExplorerView();
+            window = new Window { Width = 640, Height = 420, Content = view, ShowInTaskbar = false };
+            window.Show();
+            view.SetEntries(new[] { preview });
+            Dispatcher.UIThread.RunJobs();
+
+            int activations = 0, commands = 0;
+            ExplorerKeyCommand? lastCommand = null;
+            view.ActivateRequested += (_, _) => activations++;
+            view.CommandRequested += (_, command) => { commands++; lastCommand = command; };
+            view.ApplyClickSettings(true, true);
+            view.SingleClickDelay = TimeSpan.FromMilliseconds(150);
+
+            view.ScheduleOpenForTests(preview);
+            Check(view.HasPendingSingleClickOpen && activations == 0,
+                "Single-click open fired before the double-click interval elapsed.");
+            view.CompletePendingOpenForTests();
+            view.CompletePendingOpenForTests();
+            Check(activations == 1 && !view.HasPendingSingleClickOpen,
+                "The reserved single-click open did not fire exactly once.");
+
+            view.ScheduleOpenForTests(preview);
+            Check(view.RenameFromSecondPressForTests(preview), "The second press did not reserve a rename.");
+            Check(activations == 1 && commands == 1 && lastCommand == ExplorerKeyCommand.Rename &&
+                !view.HasPendingSingleClickOpen, "A double click did not become one rename and cancel the open.");
+            Check(!view.RenameFromSecondPressForTests(preview) && commands == 1,
+                "The second press issued a duplicate rename.");
+            view.CompletePendingOpenForTests();
+            Check(activations == 1, "The cancelled open fired after the rename.");
+
+            view.ScheduleOpenForTests(preview);
+            view.ApplyClickSettings(false, true);
+            Check(!view.HasPendingSingleClickOpen, "Turning off single-click open kept a pending open.");
+            view.CompletePendingOpenForTests();
+            Check(activations == 1, "A pending open fired after the mode changed.");
+
+            view.ApplyClickSettings(true, true);
+            view.ScheduleOpenForTests(preview);
+            view.ResetSelection();
+            Check(!view.HasPendingSingleClickOpen, "Changing the selection kept a pending open.");
+            view.ScheduleOpenForTests(preview);
+            view.SetEntries(new[] { new EntryPreview(entry, cache) });
+            Check(!view.HasPendingSingleClickOpen, "Rebinding the entries kept a pending open.");
+
+            window.Close();
+            window = null;
+
+            // A 260+ folder is refused with a clear message while long-path support
+            // is off; enabling it opens the same folder without leaving the previous view.
+            string longFolder = Path.Combine(sandbox, "click-long-한글-🐱");
+            for (int level = 0; level < 6; level++)
+                longFolder = Path.Combine(longFolder, $"긴폴더-{level}-abcdefghijklmnopqrstuvwxyz-" + new string('k', 16));
+            Directory.CreateDirectory(PathPolicy.ToExtendedPath(longFolder));
+            policyTab = new ExplorerTab(false, action => Dispatcher.UIThread.Post(action), 1, null, null, longPathsEnabled: false);
+            await policyTab.NavigateAsync(longFolder);
+            Check(policyTab.CurrentPath is null && policyTab.Error is not null && policyTab.Error.Contains("긴 경로", StringComparison.Ordinal),
+                "A long path opened although long-path support was off.");
+            policyTab.LongPathsEnabled = true;
+            await policyTab.NavigateAsync(longFolder);
+            Dispatcher.UIThread.RunJobs();
+            Check(policyTab.Error is null && string.Equals(policyTab.CurrentPath, longFolder, StringComparison.OrdinalIgnoreCase),
+                $"A long path could not be opened after enabling the setting: {policyTab.Error}");
+        }
+        finally
+        {
+            try { window?.Close(); } catch (Exception) { }
+            policyTab?.Dispose();
+            cache.Dispose();
+        }
+    }
+
+    internal static async Task RunViewIntegrationTests(string sandbox)
+    {
+        // Two tabs of one window resolve icons through the same shared store; a
+        // budget reduction is visible from both views immediately.
+        var shared = new PreviewBitmapStore(256);
+        var post = new Action<Action>(action => Dispatcher.UIThread.Post(action));
+        using (var first = new ExplorerTab(false, post, 1, null, null, true, shared))
+        using (var second = new ExplorerTab(false, post, 1, null, null, true, shared))
+        {
+            Check(ReferenceEquals(first.Cache.Store, shared) && ReferenceEquals(second.Cache.Store, shared),
+                "Two tabs did not share the window's bitmap store.");
+            Check(first.Cache.Store.BudgetBytes == 256L * 1024 * 1024, "The shared store did not start at the configured budget.");
+            shared.SetBudget(64);
+            Check(first.Cache.Store.BudgetBytes == 64L * 1024 * 1024 && second.Cache.Store.UsedBytes <= 64L * 1024 * 1024,
+                "Reducing the shared budget was not reflected in both views.");
+        }
+
+        // Long-path parent navigation stays possible while the setting is off; an
+        // arbitrary other long path is rejected with guidance.
+        string longDeep = Path.Combine(sandbox, "integration-long-한글");
+        for (int level = 0; level < 6; level++)
+            longDeep = Path.Combine(longDeep, $"단계-{level}-abcdefghijklmnopqrstuvwxyz-" + new string('m', 18));
+        string longParent = PathPolicy.Parent(longDeep)!;
+        Check(longParent.Length >= 260, "The long-path parent fixture was not still long.");
+        Directory.CreateDirectory(PathPolicy.ToExtendedPath(longDeep));
+        using (var tab = new ExplorerTab(false, post, 1, null, null, true))
+        {
+            await tab.NavigateAsync(longDeep);
+            Check(tab.Error is null && tab.CurrentPath == longDeep, "The long folder could not be opened first.");
+            tab.LongPathsEnabled = false;
+            await tab.NavigateAsync(longParent);
+            Check(tab.Error is null && string.Equals(tab.CurrentPath, longParent, StringComparison.OrdinalIgnoreCase),
+                $"Leaving a long folder for its still-long parent was blocked: {tab.Error}");
+            await tab.NavigateAsync(longDeep);
+            Check(tab.Error is not null && tab.Error.Contains("긴 경로", StringComparison.Ordinal) &&
+                string.Equals(tab.CurrentPath, longParent, StringComparison.OrdinalIgnoreCase),
+                "Entering another long path while the setting is off was not refused without moving.");
+        }
+
+        // MainWindow: recent limit, highlight preference, tile spacing and save-on-exit.
+        string storeDirectory = Path.Combine(sandbox, "integration-window");
+        Directory.CreateDirectory(storeDirectory);
+        var store = new SettingsStore(storeDirectory);
+        string root = Path.Combine(sandbox, "integration-folders");
+        var folders = new List<string>();
+        for (int index = 0; index < 8; index++)
+        {
+            string folder = Path.Combine(root, $"folder-{index:D2}");
+            Directory.CreateDirectory(folder);
+            folders.Add(folder);
+        }
+        string child = Path.Combine(folders[0], "child");
+        Directory.CreateDirectory(child);
+        store.Save(new UserSettings
+        {
+            LastLocation = folders[0],
+            SaveRecentOnExit = true,
+            HighlightRecentFolders = true,
+            RecentLimit = 20,
+            TileItemSpacing = 8,
+            ListItemSpacing = 2
+        });
+        store.SaveRecent([folders[7]]);
+
+        MainWindow? window = null;
+        try
+        {
+            window = new MainWindow(null, store);
+            window.Show();
+            for (int i = 0; i < 200 && window.ActiveTab?.CurrentPath is null; i++)
+            {
+                Dispatcher.UIThread.RunJobs();
+                await Task.Delay(15);
+            }
+            Dispatcher.UIThread.RunJobs();
+            Check(window.RecentItems.SequenceEqual([folders[0], folders[7]]),
+                "The saved recent history was not loaded once when saving on exit is enabled.");
+
+            ExplorerTab tab = window.ActiveTab!;
+            await tab.NavigateAsync(child);
+            await tab.NavigateAsync(folders[0]);
+            Dispatcher.UIThread.RunJobs();
+            Check(window.RecentItems.First() == folders[0] && window.RecentItems.Contains(child),
+                "Navigating did not record the folders in newest-first order.");
+            Check(store.LoadRecent().SequenceEqual([folders[7]]),
+                "Navigation wrote recent.json before the window closed.");
+            EntryPreview childPreview = tab.Preview.AllEntries.Single(entry => entry.Name == "child");
+            Check(childPreview.IsRecentFolder, "A recent folder was not highlighted.");
+
+            for (int index = 1; index < 8; index++)
+            {
+                await tab.NavigateAsync(folders[index]);
+            }
+            await tab.NavigateAsync(child);
+            await tab.NavigateAsync(folders[0]);
+            Dispatcher.UIThread.RunJobs();
+            Check(window.RecentItems.Count == 9 && window.RecentItems.Contains(folders[7]) && window.RecentItems.Contains(child) &&
+                window.RecentItems.Take(5).Contains(child),
+                "The recent list did not contain the visited folders and loaded history.");
+
+            window.SettingsForTests.RecentLimit = 5;
+            window.SettingsForTests.HighlightRecentFolders = false;
+            window.SettingsForTests.TileItemSpacing = 16;
+            window.SettingsForTests.FontSize = 16;
+            await window.ApplySettingsAsync();
+            Dispatcher.UIThread.RunJobs();
+            Check(window.RecentItems.Count == 5 && window.RecentItems[0] == folders[0],
+                "Shrinking the recent limit was not applied immediately to the sidebar list.");
+            Check(tab.Preview.AllEntries.All(entry => !entry.IsRecentFolder),
+                "Turning off recent highlighting did not clear existing highlights.");
+            Check(Math.Abs(tab.Preview.TileCellWidth - (124 + 2 * 16)) < 0.01,
+                "The tile cell width did not follow the changed tile spacing.");
+            Check(window.Resources.TryGetValue("TileItemWidth", out object? tileWidth) &&
+                tileWidth is double width && Math.Abs(width - (124 + 16)) < 0.01,
+                "The tile item width resource did not match the spacing calculation.");
+
+            window.SettingsForTests.HighlightRecentFolders = true;
+            await window.ApplySettingsAsync();
+            Dispatcher.UIThread.RunJobs();
+            Check(tab.Preview.AllEntries.Single(entry => entry.Name == "child").IsRecentFolder,
+                "Re-enabling recent highlighting did not restore existing highlights.");
+        }
+        finally
+        {
+            window?.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+        Check(store.LoadRecent().FirstOrDefault() == folders[0] && store.LoadRecent().Count == 5,
+            "Closing the window did not save the limited recent history once.");
+        UserSettings saved = store.Load();
+        Check(saved.RecentLimit == 5 && saved.HighlightRecentFolders && saved.TileItemSpacing == 16 && saved.FontSize == 16,
+            "The in-memory settings were not persisted with the window close.");
+
+        // With saving off, navigation is not written to disk and another window does not see it.
+        string offDirectory = Path.Combine(sandbox, "integration-window-off");
+        Directory.CreateDirectory(offDirectory);
+        var offStore = new SettingsStore(offDirectory);
+        offStore.Save(new UserSettings { SaveRecentOnExit = false, LastLocation = folders[0] });
+        offStore.SaveRecent([folders[7]]);
+        MainWindow? offWindow = null;
+        try
+        {
+            offWindow = new MainWindow(null, offStore);
+            offWindow.Show();
+            for (int i = 0; i < 200 && offWindow.ActiveTab?.CurrentPath is null; i++)
+            {
+                Dispatcher.UIThread.RunJobs();
+                await Task.Delay(15);
+            }
+            Dispatcher.UIThread.RunJobs();
+            Check(offWindow.RecentItems.SequenceEqual([folders[0]]) && !offWindow.RecentItems.Contains(folders[7]),
+                "Saved recent history was loaded although saving on exit is off.");
+            await offWindow.ActiveTab!.NavigateAsync(child);
+            Dispatcher.UIThread.RunJobs();
+            Check(offStore.LoadRecent().SequenceEqual([folders[7]]),
+                "A window with saving off changed recent.json while navigating.");
+        }
+        finally
+        {
+            try { offWindow?.Close(); } catch (Exception) { }
+            Dispatcher.UIThread.RunJobs();
+        }
+        Check(offStore.LoadRecent().SequenceEqual([folders[7]]),
+            "Closing a window with saving off changed recent.json.");
+    }
+}

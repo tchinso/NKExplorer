@@ -24,14 +24,15 @@ namespace NKExplorer.UI;
 internal static class ShellContextMenu
 {
     public static void Show(Window owner, string[] paths, PixelPoint screenLocation,
-        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken)
+        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken,
+        IReadOnlyList<ShellContextAppCommand>? appCommands = null)
     {
         if (paths.Length == 0) return;
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         string[] selection = (string[])paths.Clone();
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken);
+            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken, appCommands);
     }
 
     public static void ShowBackground(Window owner, string directoryPath, PixelPoint screenLocation,
@@ -46,11 +47,12 @@ internal static class ShellContextMenu
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
 
     private static void ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
-        Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken)
+        Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken,
+        IReadOnlyList<ShellContextAppCommand>? appCommands = null)
     {
         try
         {
-            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken);
+            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken, appCommands);
             presenter.Show(location);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
@@ -68,6 +70,7 @@ internal static class ShellContextMenu
         private readonly SynchronizationContext synchronizationContext;
         private readonly ShellMenuWorker worker;
         private readonly ShellMenuBuilder builder;
+        private readonly IReadOnlyList<ShellContextAppCommand>? appCommands;
         private readonly ContextMenu root = new()
         {
             Placement = PlacementMode.AnchorAndGravity,
@@ -79,11 +82,13 @@ internal static class ShellContextMenu
         private bool commandRequested;
 
         internal MenuPresenter(Window owner, Func<ShellMenuSession> createSession,
-            ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken)
+            ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken,
+            IReadOnlyList<ShellContextAppCommand>? appCommands = null)
         {
             this.owner = owner;
             this.favorites = favorites;
             this.cancellationToken = cancellationToken;
+            this.appCommands = appCommands;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
             worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
             builder = new ShellMenuBuilder(favorites, saveFavorites,
@@ -105,7 +110,7 @@ internal static class ShellContextMenu
 
         internal void Show(PixelPoint location)
         {
-            root.Items.Add(new MenuItem { Header = "메뉴 불러오는 중…", IsEnabled = false });
+            FillLoading(root.Items, appCommands);
             Position(root, location);
             root.Open(owner);
             worker.Start();
@@ -121,8 +126,7 @@ internal static class ShellContextMenu
         private void PopulateMenu(IReadOnlyList<ShellMenuEntry> entries)
         {
             if (closed) return;
-            root.Items.Clear();
-            foreach (MenuItem item in builder.Build(entries)) root.Items.Add(item);
+            FillLoaded(root.Items, appCommands, builder.Build(entries));
         }
 
         private void Invoke(Action<ShellMenuSession> action)
@@ -139,10 +143,7 @@ internal static class ShellContextMenu
                     Dialogs.Warn(owner, "NKExplorer", $"명령을 실행할 수 없습니다.\n{exception.Message}");
                 return;
             }
-            root.Items.Clear();
-            var error = new MenuItem { Header = "Windows 메뉴를 불러오지 못했습니다. 자세히 보기" };
-            error.Click += (_, _) => Dialogs.Warn(owner, "NKExplorer", exception.Message);
-            root.Items.Add(error);
+            FillError(root.Items, appCommands, exception, error => Dialogs.Warn(owner, "NKExplorer", error.Message));
         }
 
         private void DisposeWhenIdle()
@@ -157,6 +158,48 @@ internal static class ShellContextMenu
     internal static DrawingPoint CursorScreenPosition()
     {
         return GetCursorPos(out var point) ? new DrawingPoint(point.X, point.Y) : new DrawingPoint(0, 0);
+    }
+
+    /// <summary>Adds the app-owned commands (and a separator) below any existing content is cleared by the caller.</summary>
+    internal static void AddAppCommands(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands)
+    {
+        if (commands is not { Count: > 0 }) return;
+        foreach (ShellContextAppCommand command in commands)
+        {
+            Action invoke = command.Invoke;
+            var item = new MenuItem { Header = command.Header };
+            item.Click += (_, _) => invoke();
+            target.Add(item);
+        }
+        target.Add(new Separator());
+    }
+
+    /// <summary>Root items while the shell menu is loading; app commands stay at the top.</summary>
+    internal static void FillLoading(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands)
+    {
+        target.Clear();
+        AddAppCommands(target, commands);
+        target.Add(new MenuItem { Header = "메뉴 불러오는 중…", IsEnabled = false });
+    }
+
+    /// <summary>Root items after the shell menu loaded, preserving app commands at the top.</summary>
+    internal static void FillLoaded(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
+        IReadOnlyList<MenuItem> shellItems)
+    {
+        target.Clear();
+        AddAppCommands(target, commands);
+        foreach (MenuItem item in shellItems) target.Add(item);
+    }
+
+    /// <summary>Root items when the shell menu failed; app commands remain usable above the error.</summary>
+    internal static void FillError(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
+        Exception exception, Action<Exception> showDetails)
+    {
+        target.Clear();
+        AddAppCommands(target, commands);
+        var error = new MenuItem { Header = "Windows 메뉴를 불러오지 못했습니다. 자세히 보기" };
+        error.Click += (_, _) => showDetails(exception);
+        target.Add(error);
     }
 
     /// <summary>Builds the visible menu tree from shell entries, independently of the shell worker.</summary>
@@ -408,3 +451,6 @@ internal sealed class DispatcherSynchronizationContext : SynchronizationContext
     public override void Post(SendOrPostCallback callback, object? state) =>
         Dispatcher.UIThread.Post(() => callback(state));
 }
+
+/// <summary>An app-owned command shown at the top of the shell context menu.</summary>
+internal sealed record ShellContextAppCommand(string Header, Action Invoke);
