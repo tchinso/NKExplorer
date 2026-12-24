@@ -25,8 +25,9 @@ internal sealed class PreviewImageCache : IDisposable
     private readonly MediaMetadataReader metadataReader = new();
     private readonly Dictionary<string, Bitmap> images = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> imageOrder = new();
-    private readonly Dictionary<string, (string Resolution, string Duration)> metadata = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MediaMetadata?> metadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> metadataOrder = new();
+    private readonly Dictionary<string, Task<MediaMetadata?>> metadataRequests = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> failedImages = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> failedOrder = new();
     private readonly HashSet<string> pendingImages = new(StringComparer.OrdinalIgnoreCase);
@@ -83,9 +84,9 @@ internal sealed class PreviewImageCache : IDisposable
     {
         if (disposed) return;
         string key = MetadataKey(preview.Entry);
-        if (metadata.TryGetValue(key, out (string Resolution, string Duration) cached))
+        if (metadata.TryGetValue(key, out MediaMetadata? cached))
         {
-            preview.ApplyMetadata(cached.Resolution, cached.Duration);
+            preview.ApplyMetadata(cached);
             return;
         }
         if (pendingMetadata.Contains(key) || pendingMetadata.Count >= MaximumPending || !MediaMetadataReader.IsSupported(preview.Entry.FullPath)) return;
@@ -175,19 +176,18 @@ internal sealed class PreviewImageCache : IDisposable
     {
         try
         {
-            MediaMetadata? result = await metadataReader.ReadAsync(entry.FullPath, token).ConfigureAwait(true);
+            MediaMetadata? result = await GetMetadataAsync(entry, key, token).ConfigureAwait(true);
             if (disposed || requestGeneration != generation || token.IsCancellationRequested) return;
-            var value = (Formatting.Resolution(result), result?.Duration is { } length ? Formatting.Duration(length) : string.Empty);
-            RememberMetadata(key, value);
-            preview.ApplyMetadata(value.Item1, value.Item2);
+            RememberMetadata(key, result);
+            preview.ApplyMetadata(result);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or ExternalException or InvalidOperationException)
         {
             if (!disposed && requestGeneration == generation)
             {
-                RememberMetadata(key, (string.Empty, string.Empty));
-                preview.ApplyMetadata(string.Empty, string.Empty);
+                RememberMetadata(key, null);
+                preview.ApplyMetadata(null);
             }
         }
         finally
@@ -195,6 +195,97 @@ internal sealed class PreviewImageCache : IDisposable
             if (!disposed && requestGeneration == generation) pendingMetadata.Remove(key);
         }
     }
+
+    /// <summary>
+    /// Collects metadata for every supported file of an explicit media-column
+    /// sort. Results are kept for this request even if the bounded display cache
+    /// evicts the same entries later. The caller awaits this on the UI thread.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, MediaSortKey>> ReadSortKeysAsync(
+        IReadOnlyList<FileEntry> entries, CancellationToken cancellationToken)
+    {
+        var keys = new Dictionary<string, MediaSortKey>(StringComparer.OrdinalIgnoreCase);
+        int requestGeneration = generation;
+        var pending = new List<(FileEntry Entry, string Key)>();
+        foreach (FileEntry entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (entry.IsDirectory || !MediaMetadataReader.IsSupported(entry.FullPath)) continue;
+            string key = MetadataKey(entry);
+            if (metadata.TryGetValue(key, out MediaMetadata? cached))
+            {
+                keys[entry.FullPath] = ToSortKey(cached);
+                continue;
+            }
+            pending.Add((entry, key));
+        }
+
+        // Bounded batches keep the metadata queue and the UI alive; the reader
+        // itself limits concurrent shell property requests.
+        const int batchSize = 256;
+        for (int start = 0; start < pending.Count; start += batchSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int count = Math.Min(batchSize, pending.Count - start);
+            var tasks = new Task<MediaMetadata?>[count];
+            for (int index = 0; index < count; index++)
+            {
+                (FileEntry entry, string key) = pending[start + index];
+                tasks[index] = LoadMetadataForSortAsync(entry, key, cancellationToken);
+            }
+
+            MediaMetadata?[] results = await Task.WhenAll(tasks).ConfigureAwait(true);
+            if (disposed || requestGeneration != generation || cancellationToken.IsCancellationRequested) break;
+            for (int index = 0; index < count; index++)
+            {
+                (FileEntry entry, string key) = pending[start + index];
+                MediaMetadata? result = results[index];
+                keys[entry.FullPath] = ToSortKey(result);
+                RememberMetadata(key, result);
+            }
+        }
+        return keys;
+    }
+
+    private async Task<MediaMetadata?> LoadMetadataForSortAsync(FileEntry entry, string key, CancellationToken token)
+    {
+        try
+        {
+            return await GetMetadataAsync(entry, key, token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // One unreadable file must not abandon the whole column sort.
+            return null;
+        }
+    }
+
+    /// <summary>Shares one in-flight property read per path and lets each waiter cancel independently.</summary>
+    private Task<MediaMetadata?> GetMetadataAsync(FileEntry entry, string key, CancellationToken token)
+    {
+        Task<MediaMetadata?> task;
+        lock (metadataRequests)
+        {
+            if (!metadataRequests.TryGetValue(key, out task!))
+            {
+                task = metadataReader.ReadAsync(entry.FullPath, CancellationToken.None);
+                metadataRequests[key] = task;
+                _ = task.ContinueWith(completed =>
+                {
+                    _ = completed.Exception;
+                    lock (metadataRequests) metadataRequests.Remove(key);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        return token.CanBeCanceled ? task.WaitAsync(token) : task;
+    }
+
+    private static MediaSortKey ToSortKey(MediaMetadata? value) =>
+        value is null ? default : new MediaSortKey(value.Width, value.Height, value.Duration?.Ticks);
 
     private void DrainDeferred()
     {
@@ -234,7 +325,7 @@ internal sealed class PreviewImageCache : IDisposable
 
     private static string MetadataKey(FileEntry entry) => $"{entry.FullPath}|{entry.LastWriteTime.UtcTicks}|{entry.Length}";
 
-    private void RememberMetadata(string key, (string Resolution, string Duration) value)
+    private void RememberMetadata(string key, MediaMetadata? value)
     {
         metadata[key] = value;
         metadataOrder.Enqueue(key);
@@ -259,6 +350,7 @@ internal sealed class PreviewImageCache : IDisposable
         imageOrder.Clear();
         metadata.Clear();
         metadataOrder.Clear();
+        lock (metadataRequests) metadataRequests.Clear();
         failedImages.Clear();
         failedOrder.Clear();
         pendingImages.Clear();

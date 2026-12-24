@@ -8,13 +8,17 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives.PopupPositioning;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using NKExplorer.Shell;
+using ShapePath = Avalonia.Controls.Shapes.Path;
 
 namespace NKExplorer.UI;
 
 /// <summary>
 /// Presents Windows shell commands with a small, persistent favorites section.
+/// Favorites are starred in the "더 보기" submenu so that the default menu stays clean.
 /// Must be called on the Avalonia UI thread, which runs in an STA.
 /// </summary>
 internal static class ShellContextMenu
@@ -60,10 +64,10 @@ internal static class ShellContextMenu
     {
         private readonly Window owner;
         private readonly ISet<string> favorites;
-        private readonly Action saveFavorites;
         private readonly CancellationToken cancellationToken;
         private readonly SynchronizationContext synchronizationContext;
         private readonly ShellMenuWorker worker;
+        private readonly ShellMenuBuilder builder;
         private readonly ContextMenu root = new()
         {
             Placement = PlacementMode.AnchorAndGravity,
@@ -79,10 +83,17 @@ internal static class ShellContextMenu
         {
             this.owner = owner;
             this.favorites = favorites;
-            this.saveFavorites = saveFavorites;
             this.cancellationToken = cancellationToken;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
             worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
+            builder = new ShellMenuBuilder(favorites, saveFavorites,
+                command => Invoke(session => session.Invoke(command)),
+                () =>
+                {
+                    DrawingPoint position = CursorScreenPosition();
+                    Invoke(session => session.ShowOriginal(position, cancellationToken));
+                },
+                exception => Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}"));
             root.Closed += (_, _) =>
             {
                 closed = true;
@@ -111,107 +122,7 @@ internal static class ShellContextMenu
         {
             if (closed) return;
             root.Items.Clear();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ShellMenuEntry favorite in EnumerateFavorites(entries, seen))
-            {
-                MenuItem? item = CreateItem(favorite, false);
-                if (item is not null) root.Items.Add(item);
-            }
-
-            var more = new MenuItem { Header = "더 보기" };
-            AddEntries(more.Items, entries, true);
-            if (more.Items.Count > 0) more.Items.Add(new Separator());
-            var original = new MenuItem { Header = "Windows 원본 메뉴" };
-            original.Click += (_, _) =>
-            {
-                DrawingPoint position = CursorScreenPosition();
-                Invoke(session => session.ShowOriginal(position, cancellationToken));
-            };
-            more.Items.Add(original);
-            root.Items.Add(more);
-        }
-
-        private static DrawingPoint CursorScreenPosition()
-        {
-            return GetCursorPos(out var point) ? new DrawingPoint(point.X, point.Y) : new DrawingPoint(0, 0);
-        }
-
-        private IEnumerable<ShellMenuEntry> EnumerateFavorites(IEnumerable<ShellMenuEntry> entries,
-            HashSet<string> seen)
-        {
-            foreach (ShellMenuEntry entry in entries)
-            {
-                if (entry.IsSeparator) continue;
-                if (favorites.Contains(entry.Key) && seen.Add(entry.Key)) yield return entry;
-                foreach (ShellMenuEntry child in EnumerateFavorites(entry.Children, seen)) yield return child;
-            }
-        }
-
-        private void AddEntries(ItemCollection target, IEnumerable<ShellMenuEntry> entries,
-            bool excludeFavorites)
-        {
-            bool pendingSeparator = false;
-            foreach (ShellMenuEntry entry in entries)
-            {
-                if (entry.IsSeparator)
-                {
-                    pendingSeparator = target.Count > 0;
-                    continue;
-                }
-                if (excludeFavorites && favorites.Contains(entry.Key)) continue;
-                MenuItem? item = CreateItem(entry, excludeFavorites);
-                if (item is null) continue;
-                if (pendingSeparator) target.Add(new Separator());
-                pendingSeparator = false;
-                target.Add(item);
-            }
-        }
-
-        private MenuItem? CreateItem(ShellMenuEntry entry, bool excludeFavorites)
-        {
-            var item = new FavoriteMenuItem(entry.Text.Replace("_", "__", StringComparison.Ordinal),
-                () => ShowFavoriteAction(entry.Key))
-            {
-                IsEnabled = entry.Enabled,
-                ToggleType = MenuItemToggleType.None,
-                IsChecked = entry.Checked
-            };
-            ToolTip.SetTip(item, "항목을 마우스 오른쪽 버튼으로 클릭하여 즐겨찾기를 설정합니다.");
-            AddEntries(item.Items, entry.Children, excludeFavorites);
-            if (item.Items.Count == 0 && entry.Command is uint command)
-                item.Click += (_, _) => Invoke(session => session.Invoke(command));
-            else if (item.Items.Count == 0 && entry.Command is null)
-                return null;
-            return item;
-        }
-
-        private void ShowFavoriteAction(string key)
-        {
-            DrawingPoint position = CursorScreenPosition();
-            root.Close();
-            var popup = new ContextMenu
-            {
-                Placement = PlacementMode.AnchorAndGravity,
-                PlacementAnchor = PopupAnchor.TopLeft,
-                PlacementGravity = PopupGravity.BottomRight
-            };
-            var toggle = new MenuItem { Header = favorites.Contains(key) ? "즐겨찾기에서 제거" : "즐겨찾기에 추가" };
-            toggle.Click += (_, _) =>
-            {
-                try
-                {
-                    if (!favorites.Remove(key)) favorites.Add(key);
-                    saveFavorites();
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}");
-                }
-            };
-            popup.Items.Add(toggle);
-            popup.Closed += (_, _) => popup.Items.Clear();
-            Position(popup, new PixelPoint(position.X, position.Y));
-            popup.Open(owner);
+            foreach (MenuItem item in builder.Build(entries)) root.Items.Add(item);
         }
 
         private void Invoke(Action<ShellMenuSession> action)
@@ -243,41 +154,239 @@ internal static class ShellContextMenu
         }
     }
 
-    /// <summary>A menu item whose right click opens the favorites action instead of running the command.</summary>
+    internal static DrawingPoint CursorScreenPosition()
+    {
+        return GetCursorPos(out var point) ? new DrawingPoint(point.X, point.Y) : new DrawingPoint(0, 0);
+    }
+
+    /// <summary>Builds the visible menu tree from shell entries, independently of the shell worker.</summary>
+    internal sealed class ShellMenuBuilder
+    {
+        private readonly ISet<string> favorites;
+        private readonly Action saveFavorites;
+        private readonly Action<uint> invokeCommand;
+        private readonly Action showOriginal;
+        private readonly Action<Exception>? saveFailed;
+        private readonly Dictionary<string, List<FavoriteMenuItem>> starredItems = new(StringComparer.OrdinalIgnoreCase);
+
+        internal ShellMenuBuilder(ISet<string> favorites, Action saveFavorites, Action<uint> invokeCommand,
+            Action showOriginal, Action<Exception>? saveFailed = null)
+        {
+            this.favorites = favorites;
+            this.saveFavorites = saveFavorites;
+            this.invokeCommand = invokeCommand;
+            this.showOriginal = showOriginal;
+            this.saveFailed = saveFailed;
+        }
+
+        internal List<MenuItem> Build(IReadOnlyList<ShellMenuEntry> entries)
+        {
+            starredItems.Clear();
+            var result = new List<MenuItem>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ShellMenuEntry favorite in EnumerateFavorites(entries, seen))
+            {
+                MenuItem? item = CreateItem(favorite, showFavoriteStars: false);
+                if (item is not null) result.Add(item);
+            }
+
+            var more = new MenuItem { Header = "더 보기" };
+            AddEntries(more.Items, entries, showFavoriteStars: true);
+            if (more.Items.Count > 0) more.Items.Add(new Separator());
+            var original = new MenuItem { Header = "Windows 원본 메뉴" };
+            original.Click += (_, _) => showOriginal();
+            more.Items.Add(original);
+            result.Add(more);
+            return result;
+        }
+
+        private IEnumerable<ShellMenuEntry> EnumerateFavorites(IEnumerable<ShellMenuEntry> entries,
+            HashSet<string> seen)
+        {
+            foreach (ShellMenuEntry entry in entries)
+            {
+                if (entry.IsSeparator) continue;
+                if (favorites.Contains(entry.Key) && seen.Add(entry.Key)) yield return entry;
+                foreach (ShellMenuEntry child in EnumerateFavorites(entry.Children, seen)) yield return child;
+            }
+        }
+
+        private void AddEntries(ItemCollection target, IEnumerable<ShellMenuEntry> entries, bool showFavoriteStars)
+        {
+            bool pendingSeparator = false;
+            foreach (ShellMenuEntry entry in entries)
+            {
+                if (entry.IsSeparator)
+                {
+                    pendingSeparator = target.Count > 0;
+                    continue;
+                }
+                MenuItem? item = CreateItem(entry, showFavoriteStars);
+                if (item is null) continue;
+                if (pendingSeparator) target.Add(new Separator());
+                pendingSeparator = false;
+                target.Add(item);
+            }
+        }
+
+        private MenuItem? CreateItem(ShellMenuEntry entry, bool showFavoriteStars)
+        {
+            bool starred = favorites.Contains(entry.Key);
+            var item = new FavoriteMenuItem(entry.Text.Replace("_", "__", StringComparison.Ordinal),
+                showStar: showFavoriteStars, starred: starred, shellEnabled: entry.Enabled,
+                onStarClick: showFavoriteStars ? () => ToggleFavorite(entry.Key) : null)
+            {
+                ToggleType = MenuItemToggleType.None,
+                IsChecked = entry.Checked
+            };
+            if (showFavoriteStars)
+            {
+                if (!starredItems.TryGetValue(entry.Key, out List<FavoriteMenuItem>? sameKey))
+                    starredItems[entry.Key] = sameKey = [];
+                sameKey.Add(item);
+            }
+            AddEntries(item.Items, entry.Children, showFavoriteStars);
+            if (item.Items.Count == 0 && entry.Command is uint command)
+            {
+                if (entry.Enabled) item.Click += (_, _) => invokeCommand(command);
+            }
+            else if (item.Items.Count == 0 && entry.Command is null)
+                return null;
+            return item;
+        }
+
+        /// <summary>Toggles one command key and synchronizes every visible star for that key.</summary>
+        internal void ToggleFavorite(string key)
+        {
+            bool starred;
+            if (favorites.Contains(key))
+            {
+                favorites.Remove(key);
+                starred = false;
+            }
+            else
+            {
+                favorites.Add(key);
+                starred = true;
+            }
+            if (starredItems.TryGetValue(key, out List<FavoriteMenuItem>? items))
+                foreach (FavoriteMenuItem item in items) item.SetStarred(starred);
+            try
+            {
+                saveFavorites();
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
+                System.Security.SecurityException)
+            {
+                saveFailed?.Invoke(exception);
+            }
+        }
+    }
+
+    /// <summary>A menu item that optionally carries a favorite star in its icon column.</summary>
     internal sealed class FavoriteMenuItem : MenuItem
     {
-        private readonly Action rightClick;
+        private const string StarGeometry =
+            "M12 3.2l2.7 5.7 6.2.8-4.6 4.3 1.2 6.1L12 17.2l-5.5 2.9 1.2-6.1L3.1 9.7l6.2-.8Z";
+        private readonly Border? starHost;
+        private readonly Action? starClicked;
+        private IPointer? pressedPointer;
+        private bool pressedOnStar;
 
-        internal FavoriteMenuItem(string header, Action rightClick)
+        internal FavoriteMenuItem(string header, bool showStar = false, bool starred = false,
+            Action? onStarClick = null, bool shellEnabled = true)
         {
-            this.rightClick = rightClick;
             Header = header;
+            ShellEnabled = shellEnabled;
+            starClicked = onStarClick;
+            if (!showStar) return;
+
+            starHost = new Border
+            {
+                Classes = { "menuStar" },
+                Width = 22,
+                Height = 22,
+                Background = Avalonia.Media.Brushes.Transparent,
+                Child = new ShapePath
+                {
+                    Data = Geometry.Parse(StarGeometry),
+                    Width = 14,
+                    Height = 14,
+                    Stretch = Stretch.Uniform,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+                }
+            };
+            Icon = starHost;
+            SetStarred(starred);
+            // Tunneling observes the star before MenuItem's own click, submenu and
+            // dismissal handling, so a star press never runs or opens the command.
+            AddHandler(PointerPressedEvent, OnStarPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+            AddHandler(PointerReleasedEvent, OnStarPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+            AddHandler(PointerCaptureLostEvent, OnStarPointerCaptureLost, RoutingStrategies.Tunnel, handledEventsToo: true);
         }
+
+        /// <summary>Whether the underlying shell command is enabled; the item itself stays interactive for its star.</summary>
+        internal bool ShellEnabled { get; }
+
+        internal bool HasStar => starHost is not null;
+
+        internal bool IsStarred { get; private set; }
 
         // A derived control is styled by its own type unless it opts into the base
         // key. Without this the Fluent theme supplies no template and the item
         // renders as an empty line.
         protected override Type StyleKeyOverride => typeof(MenuItem);
 
-        protected override void OnPointerPressed(PointerPressedEventArgs e)
+        internal void SetStarred(bool starred)
         {
-            if (e.GetCurrentPoint(this).Properties.IsRightButtonPressed)
-            {
-                e.Handled = true;
-                return;
-            }
-            base.OnPointerPressed(e);
+            if (starHost is null) return;
+            IsStarred = starred;
+            starHost.Classes.Set("starred", starred);
+            AutomationPropertiesSetName(starHost, starred ? "즐겨찾기에서 제거" : "즐겨찾기에 추가");
         }
 
-        protected override void OnPointerReleased(PointerReleasedEventArgs e)
+        private static void AutomationPropertiesSetName(Control control, string name) =>
+            Avalonia.Automation.AutomationProperties.SetName(control, name);
+
+        private bool IsInStar(object? source)
         {
-            if (e.InitialPressMouseButton == MouseButton.Right)
+            if (starHost is null || source is not Visual visual) return false;
+            for (Visual? current = visual; current is not null; current = current.GetVisualParent())
             {
-                e.Handled = true;
-                rightClick();
-                return;
+                if (ReferenceEquals(current, starHost)) return true;
+                if (ReferenceEquals(current, this)) return false;
             }
-            base.OnPointerReleased(e);
+            return false;
+        }
+
+        private void OnStarPointerPressed(object? sender, PointerPressedEventArgs e)
+        {
+            if (starHost is null || !IsInStar(e.Source)) return;
+            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+            pressedOnStar = true;
+            pressedPointer = e.Pointer;
+            e.Handled = true;
+        }
+
+        private void OnStarPointerReleased(object? sender, PointerReleasedEventArgs e)
+        {
+            if (!pressedOnStar || starHost is null) return;
+            if (!ReferenceEquals(e.Pointer, pressedPointer) || e.InitialPressMouseButton != MouseButton.Left) return;
+            pressedOnStar = false;
+            pressedPointer = null;
+            e.Handled = true;
+            AvaloniaPoint position = e.GetPosition(starHost);
+            bool inside = IsInStar(e.Source) ||
+                (position.X >= 0 && position.Y >= 0 && position.X <= starHost.Bounds.Width && position.Y <= starHost.Bounds.Height);
+            if (inside) starClicked?.Invoke();
+        }
+
+        private void OnStarPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+        {
+            if (!pressedOnStar || !ReferenceEquals(e.Pointer, pressedPointer)) return;
+            pressedOnStar = false;
+            pressedPointer = null;
         }
     }
 

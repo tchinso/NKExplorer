@@ -5,7 +5,30 @@ public enum DirectorySortColumn
     Name,
     Extension,
     Size,
-    Modified
+    Modified,
+    Resolution,
+    Duration
+}
+
+/// <summary>Media values used to order the resolution and duration columns.</summary>
+internal readonly record struct MediaSortKey(int? Width, int? Height, long? DurationTicks)
+{
+    internal bool HasResolution => Width is > 0 && Height is > 0;
+
+    internal bool HasDuration => DurationTicks is not null;
+
+    internal long PixelCount => (long)Width!.Value * Height!.Value;
+}
+
+/// <summary>
+/// Optional values supplied by the view for sorting. The comparer reads only
+/// this snapshot, so ordering never touches the disk or a shell property store.
+/// </summary>
+internal sealed class DirectorySortContext
+{
+    public IReadOnlyDictionary<string, MediaSortKey>? MediaKeys { get; init; }
+
+    public Func<string, long?>? FolderSize { get; init; }
 }
 
 /// <summary>Controls the entries returned by a directory listing.</summary>
@@ -23,4 +46,7 @@ public sealed record DirectoryQuery
 
     /// <summary>Skips sorting during directory enumeration; cached filtering always sorts its output.</summary>
     public bool SkipSort { get; init; }
+
+    /// <summary>Per-view media values and known folder totals for the comparer.</summary>
+    internal DirectorySortContext? SortContext { get; init; }
 }

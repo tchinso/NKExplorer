@@ -23,19 +23,22 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     private int iconRequested;
     private int metadataRequested;
 
-    internal EntryPreview(FileEntry entry, PreviewImageCache cache)
+    internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null)
     {
         Entry = entry;
         this.cache = cache;
         (geometry, brush) = EntryIcons.For(entry.IsDirectory, entry.Extension);
         TypeText = Formatting.TypeName(entry);
-        SizeText = entry.IsDirectory ? string.Empty : Formatting.Size(entry.Length);
+        SizeText = entry.IsDirectory
+            ? folderSize is { } total ? Formatting.Size(total) : string.Empty
+            : Formatting.Size(entry.Length);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public FileEntry Entry { get; }
     public string Name => Entry.Name;
+    public string FullPath => Entry.FullPath;
     public string TypeText { get; }
     public string SizeText { get; }
     public string ModifiedText => Entry.LastWriteTime.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
@@ -84,8 +87,8 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     {
         get
         {
-            string value = string.Join(" · ", new[] { Resolution, Duration }.Where(part => part.Length > 0));
-            return value;
+            string[] parts = { Entry.IsDirectory ? SizeText : string.Empty, Resolution, Duration };
+            return string.Join(" · ", parts.Where(part => part.Length > 0));
         }
     }
 
@@ -111,10 +114,10 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         Raise(nameof(HasIcon));
     }
 
-    internal void ApplyMetadata(string? width, string? length)
+    internal void ApplyMetadata(MediaMetadata? value)
     {
-        resolution = width ?? string.Empty;
-        duration = length ?? string.Empty;
+        resolution = Formatting.Resolution(value);
+        duration = value?.Duration is { } length ? Formatting.Duration(length) : string.Empty;
         Raise(nameof(Resolution));
         Raise(nameof(Duration));
         Raise(nameof(DetailText));

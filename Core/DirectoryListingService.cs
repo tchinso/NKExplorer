@@ -38,26 +38,53 @@ public sealed class DirectoryListingService
         DirectoryQuery options = query ?? new DirectoryQuery();
         return Task.Run(() =>
         {
-            var filtered = new List<FileEntry>(entries.Count);
-            for (int i = 0; i < entries.Count; i++)
-            {
-                if ((i & 255) == 0)
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                FileEntry entry = entries[i];
-                if (Include(entry.Name.AsSpan(), entry.Attributes, options))
-                    filtered.Add(entry);
-            }
-
+            List<FileEntry> filtered = FilterCore(entries, options, cancellationToken);
             Sort(filtered, options, cancellationToken);
             return filtered;
         }, cancellationToken);
     }
 
+    /// <summary>Applies the hidden and name filters to an existing snapshot.</summary>
+    internal Task<List<FileEntry>> FilterAsync(
+        IReadOnlyList<FileEntry> entries,
+        DirectoryQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        DirectoryQuery options = query ?? new DirectoryQuery();
+        return Task.Run(() => FilterCore(entries, options, cancellationToken), cancellationToken);
+    }
+
+    /// <summary>Sorts a caller-owned list in place; the view can add per-column data to the query.</summary>
+    internal Task<List<FileEntry>> SortAsync(
+        List<FileEntry> entries,
+        DirectoryQuery? query = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        DirectoryQuery options = query ?? new DirectoryQuery();
+        return Task.Run(() =>
+        {
+            Sort(entries, options, cancellationToken);
+            return entries;
+        }, cancellationToken);
+    }
+
     private static List<FileEntry> List(string directoryPath, DirectoryQuery query, CancellationToken cancellationToken)
     {
-        // FileSystemEnumerable exposes the OS directory record directly. This
-        // avoids creating a FileInfo and making a separate stat call per item.
+        List<FileEntry> entries = ReadEntries(directoryPath, query, cancellationToken);
+        if (!query.SkipSort)
+            Sort(entries, query, cancellationToken);
+        return entries;
+    }
+
+    /// <summary>
+    /// Enumerates one directory using the Windows directory record. The indexer
+    /// reuses this path so it never creates a FileInfo or a second stat per item.
+    /// </summary>
+    internal static List<FileEntry> ReadEntries(string directoryPath, DirectoryQuery query,
+        CancellationToken cancellationToken)
+    {
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = false,
@@ -90,9 +117,23 @@ public sealed class DirectoryListingService
             entries.Add(entry);
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (!query.SkipSort)
-            Sort(entries, query, cancellationToken);
         return entries;
+    }
+
+    private static List<FileEntry> FilterCore(IReadOnlyList<FileEntry> entries, DirectoryQuery query,
+        CancellationToken cancellationToken)
+    {
+        var filtered = new List<FileEntry>(entries.Count);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if ((i & 255) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            FileEntry entry = entries[i];
+            if (Include(entry.Name.AsSpan(), entry.Attributes, query))
+                filtered.Add(entry);
+        }
+        return filtered;
     }
 
     private static bool Include(ReadOnlySpan<char> name, FileAttributes attributes, DirectoryQuery query)
@@ -111,7 +152,7 @@ public sealed class DirectoryListingService
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            entries.Sort(new EntryComparer(query.SortBy, query.Descending, cancellationToken));
+            entries.Sort(new EntryComparer(query.SortBy, query.Descending, query.SortContext, cancellationToken));
         }
         catch (InvalidOperationException exception) when (
             exception.InnerException is OperationCanceledException && cancellationToken.IsCancellationRequested)
@@ -126,13 +167,16 @@ public sealed class DirectoryListingService
     {
         private readonly DirectorySortColumn _column;
         private readonly bool _descending;
+        private readonly DirectorySortContext? _context;
         private readonly CancellationToken _cancellationToken;
         private int _comparisons;
 
-        public EntryComparer(DirectorySortColumn column, bool descending, CancellationToken cancellationToken)
+        public EntryComparer(DirectorySortColumn column, bool descending, DirectorySortContext? context,
+            CancellationToken cancellationToken)
         {
             _column = column;
             _descending = descending;
+            _context = context;
             _cancellationToken = cancellationToken;
         }
 
@@ -149,23 +193,72 @@ public sealed class DirectoryListingService
             if (left.IsDirectory != right.IsDirectory)
                 return left.IsDirectory ? -1 : 1;
 
-            return _descending ? CompareFields(right, left) : CompareFields(left, right);
-        }
-
-        private int CompareFields(FileEntry left, FileEntry right)
-        {
             int result = _column switch
             {
-                DirectorySortColumn.Extension => StringComparer.OrdinalIgnoreCase.Compare(left.Extension, right.Extension),
-                DirectorySortColumn.Size => left.Length.CompareTo(right.Length),
-                DirectorySortColumn.Modified => left.LastWriteTime.CompareTo(right.LastWriteTime),
-                _ => StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name)
+                DirectorySortColumn.Extension => Directional(StringComparer.OrdinalIgnoreCase.Compare(left.Extension, right.Extension)),
+                DirectorySortColumn.Size => CompareSize(left, right),
+                DirectorySortColumn.Modified => Directional(left.LastWriteTime.CompareTo(right.LastWriteTime)),
+                DirectorySortColumn.Resolution => CompareMedia(left, right, resolution: true),
+                DirectorySortColumn.Duration => CompareMedia(left, right, resolution: false),
+                _ => Directional(StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name))
             };
 
-            if (result == 0)
-                result = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
-            if (result == 0)
-                result = StringComparer.Ordinal.Compare(left.Name, right.Name);
+            if (result == 0) result = CompareNames(left, right);
+            return result;
+        }
+
+        private int Directional(int result) => _descending ? -result : result;
+
+        private int CompareSize(FileEntry left, FileEntry right)
+        {
+            long? leftSize = SizeOf(left);
+            long? rightSize = SizeOf(right);
+            bool leftKnown = leftSize is not null;
+            bool rightKnown = rightSize is not null;
+            // An unknown folder total is not zero; keep it last in both directions.
+            if (leftKnown != rightKnown) return leftKnown ? -1 : 1;
+            if (!leftKnown) return 0;
+            return Directional(leftSize!.Value.CompareTo(rightSize!.Value));
+        }
+
+        private long? SizeOf(FileEntry entry) =>
+            entry.IsDirectory ? _context?.FolderSize?.Invoke(entry.FullPath) : entry.Length;
+
+        private int CompareMedia(FileEntry left, FileEntry right, bool resolution)
+        {
+            MediaSortKey leftKey = KeyOf(left);
+            MediaSortKey rightKey = KeyOf(right);
+            bool leftKnown = resolution ? leftKey.HasResolution : leftKey.HasDuration;
+            bool rightKnown = resolution ? rightKey.HasResolution : rightKey.HasDuration;
+            // Unknown values are unavailable rather than small, so they are last
+            // in both directions.
+            if (leftKnown != rightKnown) return leftKnown ? -1 : 1;
+            if (!leftKnown) return 0;
+
+            int result = resolution
+                ? CompareResolution(leftKey, rightKey)
+                : leftKey.DurationTicks!.Value.CompareTo(rightKey.DurationTicks!.Value);
+            return Directional(result);
+        }
+
+        private static int CompareResolution(MediaSortKey left, MediaSortKey right)
+        {
+            int result = left.PixelCount.CompareTo(right.PixelCount);
+            if (result == 0) result = left.Width!.Value.CompareTo(right.Width!.Value);
+            if (result == 0) result = left.Height!.Value.CompareTo(right.Height!.Value);
+            return result;
+        }
+
+        private MediaSortKey KeyOf(FileEntry entry) =>
+            _context?.MediaKeys is { } keys && keys.TryGetValue(entry.FullPath, out MediaSortKey value)
+                ? value : default;
+
+        private static int CompareNames(FileEntry left, FileEntry right)
+        {
+            int result = StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
+            if (result == 0) result = StringComparer.Ordinal.Compare(left.Name, right.Name);
+            if (result == 0) result = StringComparer.OrdinalIgnoreCase.Compare(left.FullPath, right.FullPath);
+            if (result == 0) result = StringComparer.Ordinal.Compare(left.FullPath, right.FullPath);
             return result;
         }
     }

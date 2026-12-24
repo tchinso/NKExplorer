@@ -1,5 +1,8 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives.PopupPositioning;
 using Avalonia.Input;
@@ -9,6 +12,7 @@ using Avalonia.Threading;
 using NKExplorer.Configuration;
 using NKExplorer.Core;
 using NKExplorer.FileOperations;
+using NKExplorer.Shell;
 using ShapePath = Avalonia.Controls.Shapes.Path;
 
 namespace NKExplorer.UI;
@@ -20,12 +24,17 @@ public sealed partial class MainWindow : Window
     private readonly SettingsStore settingsStore;
     private readonly List<ExplorerTab> tabs = [];
     private readonly DispatcherTimer filterTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private readonly RecentDirectories recentDirectories = new();
+    private readonly DirectoryIndexCache indexCache = new(action => Dispatcher.UIThread.Post(action));
     private readonly string? initialPath;
     private ExplorerTab? activeTab;
+    private StackPanel? recentPanel;
+    private bool recentExpanded = true;
     private CancellationTokenSource? contextMenuCancellation;
     private PixelRect normalBounds;
     private bool syncingControls;
     private bool initialTabOpened;
+    private bool openingExplorer;
     private bool closing;
     private bool settingsSaveWarningShown;
     private Exception? settingsSaveFailure;
@@ -48,6 +57,7 @@ public sealed partial class MainWindow : Window
             filterTimer.Stop();
             if (activeTab is { } tab) await tab.SetFilterAsync(FilterBox.Text ?? string.Empty);
         };
+        indexCache.StateChanged += OnIndexStateChanged;
         Opened += async (_, _) => await InitializeAsync();
         Closing += OnWindowClosing;
         Closed += (_, _) => Cleanup();
@@ -78,6 +88,24 @@ public sealed partial class MainWindow : Window
     }
 
     internal ExplorerTab? ActiveTab => activeTab;
+
+    internal IReadOnlyList<string> RecentItems => recentDirectories.Items;
+
+    internal bool RecentExpanded => recentExpanded;
+
+    internal bool RecentListVisible => recentPanel?.IsVisible == true;
+
+    /// <summary>The visible sidebar headings in display order, for the smoke tests.</summary>
+    internal IReadOnlyList<string> SidebarSectionOrder()
+    {
+        var order = new List<string>();
+        foreach (Control child in Sidebar.Children)
+        {
+            if (child is TextBlock text && text.Classes.Contains("sectionHeader")) order.Add(text.Text ?? string.Empty);
+            else if (child is Button button && AutomationProperties.GetName(button) == "최근") order.Add("최근");
+        }
+        return order;
+    }
 
     private async Task InitializeAsync()
     {
@@ -115,9 +143,11 @@ public sealed partial class MainWindow : Window
 
     private ExplorerTab CreateTab()
     {
-        var tab = new ExplorerTab(settings.ShowHiddenFiles, action => Dispatcher.UIThread.Post(action), RenderScale);
+        var tab = new ExplorerTab(settings.ShowHiddenFiles, action => Dispatcher.UIThread.Post(action),
+            RenderScale, indexCache);
         if (settings.UseTileView) tab.SetTileView(true);
         tab.StateChanged += OnTabStateChanged;
+        tab.LocationChanged += OnTabLocationChanged;
         tab.ActivateSelection += async selected => await OpenSelectionAsync(selected);
         tab.ContextMenuRequested += ShowContextMenu;
         tab.PathsDropped += async (source, request) =>
@@ -221,7 +251,9 @@ public sealed partial class MainWindow : Window
         if (tabs.Count == 1) { Close(); return; }
         int index = tabs.IndexOf(tab);
         tabs.Remove(tab);
+        indexCache.CancelIfOwner(tab);
         tab.StateChanged -= OnTabStateChanged;
+        tab.LocationChanged -= OnTabLocationChanged;
         if (ReferenceEquals(ContentHost.Content, tab.Preview)) ContentHost.Content = null;
         tab.Dispose();
         ExplorerTab next = tabs[Math.Clamp(index, 0, tabs.Count - 1)];
@@ -278,30 +310,92 @@ public sealed partial class MainWindow : Window
         BackButton.IsEnabled = tab?.CanGoBack == true;
         ForwardButton.IsEnabled = tab?.CanGoForward == true;
         UpButton.IsEnabled = tab?.CurrentPath is not null;
+        bool pathReady = tab?.CurrentPath is not null && tab.IsLoading == false;
+        bool indexRunning = indexCache.IsRunning;
+        bool indexRunningHere = tab?.CurrentPath is { } indexPath && indexCache.IsRunningForRoot(indexPath);
+        OpenExplorerButton.IsEnabled = pathReady && !openingExplorer;
+        FavoriteButton.IsEnabled = pathReady;
+        IndexButton.IsEnabled = pathReady && (!indexRunning || indexRunningHere);
         FavoriteButton.Classes.Set("starred", tab?.CurrentPath is { } path && IsFavorite(path));
-        StatusText.Text = tab is null ? string.Empty : tab.IsLoading ? "폴더를 여는 중..."
-            : tab.Error is not null ? $"열 수 없습니다: {tab.Error}"
-            : tab.SelectedCount > 0 ? $"{tab.ItemCount:N0}개 항목  ·  {tab.SelectedCount:N0}개 선택됨"
-            : $"{tab.ItemCount:N0}개 항목";
+        ToolTip.SetTip(IndexButton, IndexButtonTip(tab, indexRunning, indexRunningHere));
+        StatusText.Text = ComposeStatus(tab);
         SortStatusText.Text = tab is null ? string.Empty :
-            $"{tab.SortColumn switch { 1 => "수정한 날짜", 2 => "유형", 3 => "크기", _ => "이름" }} 기준 {(tab.SortDescending ? "내림차순" : "오름차순")}" +
+            $"{tab.SortColumn switch { 1 => "수정한 날짜", 2 => "유형", 3 => "크기", 4 => "해상도", 5 => "재생 시간", _ => "이름" }} 기준 {(tab.SortDescending ? "내림차순" : "오름차순")}" +
             (tab.IsTileView ? "  ·  타일" : "  ·  목록");
         RefreshTabTitles();
+    }
+
+    /// <summary>Composes the item count with the state of the session's explicit index.</summary>
+    private string ComposeStatus(ExplorerTab? tab)
+    {
+        if (tab is null) return string.Empty;
+        if (tab.IsLoading) return "폴더를 여는 중...";
+        if (tab.IsCollectingMetadata) return "미디어 정보를 읽는 중...";
+        if (tab.Error is not null) return $"열 수 없습니다: {tab.Error}";
+
+        if (indexCache.IsRunning)
+        {
+            IndexProgress? progress = indexCache.Progress;
+            return progress is null
+                ? "인덱싱 준비 중..."
+                : $"인덱싱 중… 파일 {progress.FileCount:N0}개 · 폴더 {progress.DirectoryCount:N0}개";
+        }
+
+        var parts = new List<string>
+        {
+            tab.SelectedCount > 0
+                ? $"{tab.ItemCount:N0}개 항목  ·  {tab.SelectedCount:N0}개 선택됨"
+                : $"{tab.ItemCount:N0}개 항목"
+        };
+        if (tab.CurrentPath is { } path)
+        {
+            if (indexCache.FindFor(path) is { } snapshot)
+            {
+                if (snapshot.GetTotalSize(path) is { } total) parts.Add($"인덱스 {Formatting.Size(total)}");
+                if (snapshot.InaccessibleDirectoryCount > 0)
+                    parts.Add($"접근 불가 폴더 {snapshot.InaccessibleDirectoryCount:N0}개");
+                if (indexCache.IsPointInTime(path)) parts.Add("완료 시점 스냅샷");
+            }
+            else if (indexCache.WasInvalidatedUnder(path))
+                parts.Add("변경 감지됨 · 다시 인덱싱 필요");
+
+            if (indexCache.LastResult is { } result &&
+                DirectoryIndexCache.IsUnderOrEqual(path, result.Root))
+            {
+                switch (result.Outcome)
+                {
+                    case DirectoryIndexOutcome.Cancelled: parts.Add("인덱싱 취소됨"); break;
+                    case DirectoryIndexOutcome.Failed: parts.Add("인덱싱 실패"); break;
+                    case DirectoryIndexOutcome.Changed: parts.Add("변경으로 인덱싱 취소됨"); break;
+                }
+            }
+        }
+        return string.Join("  ·  ", parts);
+    }
+
+    private string IndexButtonTip(ExplorerTab? tab, bool running, bool runningHere)
+    {
+        if (runningHere) return "이 폴더 인덱싱 취소";
+        if (running) return "다른 폴더를 인덱싱하는 중";
+        if (tab?.CurrentPath is not { } path) return "폴더를 연 뒤 인덱싱할 수 있습니다";
+        if (indexCache.FindFor(path) is { } snapshot)
+            return snapshot.InaccessibleDirectoryCount > 0
+                ? $"이 폴더 다시 인덱싱 (접근 불가 폴더 {snapshot.InaccessibleDirectoryCount:N0}개)"
+                : "이 폴더 다시 인덱싱";
+        if (indexCache.WasInvalidatedUnder(path)) return "변경 감지됨 · 이 폴더 다시 인덱싱";
+        if (indexCache.LastResult is { Outcome: DirectoryIndexOutcome.Failed, Message: not null } failure &&
+            DirectoryIndexCache.IsUnderOrEqual(path, failure.Root))
+            return $"인덱싱 실패: {failure.Message}";
+        return "이 폴더와 하위 폴더 인덱싱";
     }
 
     private void RebuildSidebar()
     {
         Sidebar.Children.Clear();
-        AddSection("빠른 접근");
-        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        AddLocation("홈", profile, NavIcons.Home);
-        AddLocation("바탕 화면", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), NavIcons.Desktop);
-        AddLocation("문서", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), NavIcons.Documents);
-        AddLocation("다운로드", Path.Combine(profile, "Downloads"), NavIcons.Downloads);
 
         AddSection("즐겨찾기");
         foreach (string path in settings.FavoriteFolders)
-            AddLocation(ExplorerTab.DisplayName(path), path, NavIcons.Folder, favorite: true);
+            AddLocation(Sidebar, ExplorerTab.DisplayName(path), path, NavIcons.Folder, favorite: true);
         if (settings.FavoriteFolders.Count == 0)
             Sidebar.Children.Add(new TextBlock
             {
@@ -311,19 +405,84 @@ public sealed partial class MainWindow : Window
                 TextWrapping = TextWrapping.Wrap
             });
 
+        AddRecentSection();
+
+        AddSection("빠른 접근");
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        AddLocation(Sidebar, "홈", profile, NavIcons.Home);
+        AddLocation(Sidebar, "바탕 화면", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), NavIcons.Desktop);
+        AddLocation(Sidebar, "문서", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), NavIcons.Documents);
+        AddLocation(Sidebar, "다운로드", Path.Combine(profile, "Downloads"), NavIcons.Downloads);
+
         AddSection("드라이브");
         try
         {
             foreach (DriveInfo drive in DriveInfo.GetDrives())
-                AddLocation(drive.Name, drive.Name, NavIcons.Drive);
+                AddLocation(Sidebar, drive.Name, drive.Name, NavIcons.Drive);
         }
         catch (IOException) { }
+    }
+
+    /// <summary>Adds the recent section, whose visibility the user can toggle while the window lives.</summary>
+    private void AddRecentSection()
+    {
+        var header = new Button { Classes = { "sectionToggle" } };
+        var row = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal };
+        var chevron = new ShapePath
+        {
+            Data = Geometry.Parse(recentExpanded ? NavIcons.ChevronDown : NavIcons.ChevronRight)
+        };
+        row.Children.Add(chevron);
+        row.Children.Add(new TextBlock
+        {
+            Text = "최근",
+            Classes = { "sectionHeader" },
+            Margin = new Thickness(6, 0, 0, 0)
+        });
+        header.Content = row;
+        ToolTip.SetTip(header, recentExpanded ? "최근 목록 접기" : "최근 목록 펼치기");
+        AutomationProperties.SetName(header, "최근");
+        header.Click += (_, _) =>
+        {
+            recentExpanded = !recentExpanded;
+            chevron.Data = Geometry.Parse(recentExpanded ? NavIcons.ChevronDown : NavIcons.ChevronRight);
+            ToolTip.SetTip(header, recentExpanded ? "최근 목록 접기" : "최근 목록 펼치기");
+            RebuildRecent();
+        };
+        Sidebar.Children.Add(header);
+
+        recentPanel = new StackPanel();
+        Sidebar.Children.Add(recentPanel);
+        RebuildRecent();
+    }
+
+    /// <summary>Rebuilds only the recent list, so navigation does not requery the drives.</summary>
+    private void RebuildRecent()
+    {
+        if (recentPanel is null) return;
+        recentPanel.Children.Clear();
+        recentPanel.IsVisible = recentExpanded;
+        if (!recentExpanded) return;
+        foreach (string path in recentDirectories.Items)
+            AddLocation(recentPanel, ExplorerTab.DisplayName(path), path, NavIcons.Folder);
+    }
+
+    private void OnTabLocationChanged(ExplorerTab tab, string path)
+    {
+        indexCache.CancelIfOwner(tab);
+        recentDirectories.Record(path);
+        RebuildRecent();
+    }
+
+    private void OnIndexStateChanged()
+    {
+        if (!closing) UpdateControls();
     }
 
     private void AddSection(string title) =>
         Sidebar.Children.Add(new TextBlock { Text = title, Classes = { "sectionHeader" } });
 
-    private void AddLocation(string label, string path, string icon, bool favorite = false)
+    private void AddLocation(Panel target, string label, string path, string icon, bool favorite = false)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         var button = new Button { Classes = { "navItem" } };
@@ -366,7 +525,7 @@ public sealed partial class MainWindow : Window
                 menu.Open(button);
             };
         }
-        Sidebar.Children.Add(button);
+        target.Children.Add(button);
     }
 
     private bool IsFavorite(string path)
@@ -418,6 +577,15 @@ public sealed partial class MainWindow : Window
     private void ShowContextMenu(ExplorerTab tab, ExplorerContextRequest request)
     {
         if (tab.CurrentPath is null) return;
+        string[] selection = tab.SelectedEntries().Select(entry => entry.FullPath).ToArray();
+        if (!request.Background && selection.Length > 1 && HasDifferentParents(selection))
+        {
+            // The Windows shell menu can only host siblings; tell the user instead
+            // of letting the shell session fail after a recursive search selection.
+            Dialogs.Warn(this, "NKExplorer", "같은 폴더에 있는 항목만 함께 선택할 수 있습니다.");
+            return;
+        }
+
         CancellationTokenSource cancellation = BeginContextMenuRequest();
         try
         {
@@ -425,10 +593,22 @@ public sealed partial class MainWindow : Window
                 ShellContextMenu.ShowBackground(this, tab.CurrentPath, request.ScreenPoint,
                     settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
             else
-                ShellContextMenu.Show(this, tab.SelectedEntries().Select(entry => entry.FullPath).ToArray(),
+                ShellContextMenu.Show(this, selection,
                     request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
         }
         catch (Exception exception) { ShowError("메뉴를 열 수 없습니다.", exception); }
+    }
+
+    private static bool HasDifferentParents(IReadOnlyList<string> paths)
+    {
+        string? parent = null;
+        foreach (string path in paths)
+        {
+            string? current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path));
+            if (parent is null) parent = current;
+            else if (!string.Equals(parent, current, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 
     private async Task StartDragAsync(ExplorerDragRequest request)
@@ -468,7 +648,14 @@ public sealed partial class MainWindow : Window
         { ShowError("상위 폴더로 이동할 수 없습니다.", exception); }
     }
 
-    private Task RefreshAsync() => ActiveTab?.ReloadAsync() ?? Task.CompletedTask;
+    private Task RefreshAsync()
+    {
+        if (ActiveTab is not { } tab) return Task.CompletedTask;
+        // A snapshot taken where no watcher could be created is only as fresh as
+        // its completion, so a user refresh drops it instead of trusting it.
+        indexCache.InvalidatePointInTime(tab.CurrentPath);
+        return tab.ReloadAsync();
+    }
     private void CopySelection(bool cut)
     {
         string[] paths = ActiveTab?.SelectedEntries().Select(entry => entry.FullPath).ToArray() ?? [];
@@ -674,6 +861,51 @@ public sealed partial class MainWindow : Window
     private void OnFocusAddress(object? sender, RoutedEventArgs e) => FocusAddress();
     private void OnToggleFavorite(object? sender, RoutedEventArgs e) => ToggleFavorite();
     private void OnToggleView(object? sender, RoutedEventArgs e) => SetTileView(!settings.UseTileView);
+
+    /// <summary>
+    /// Launches Windows Explorer for the confirmed folder. Explorer delegates to an
+    /// existing process, so a null or already-exited Process is a normal outcome.
+    /// </summary>
+    private async void OnOpenExplorer(object? sender, RoutedEventArgs e)
+    {
+        if (ActiveTab is not { CurrentPath: { } activePath } || ActiveTab.IsLoading || openingExplorer) return;
+        openingExplorer = true;
+        UpdateControls();
+        Exception? failure = null;
+        bool timedOut = false;
+        try
+        {
+            await WindowsExplorerLauncher.OpenAsync(activePath);
+        }
+        catch (TimeoutException)
+        {
+            timedOut = true;
+        }
+        catch (Exception exception) when (exception is Win32Exception or COMException or
+            InvalidOperationException or ArgumentException or UnauthorizedAccessException or IOException or
+            System.Security.SecurityException)
+        {
+            failure = exception;
+        }
+        finally
+        {
+            openingExplorer = false;
+            if (!closing) UpdateControls();
+        }
+
+        if (closing) return;
+        if (timedOut)
+            Dialogs.Warn(this, "NKExplorer", "Windows 탐색기 응답이 지연되고 있습니다.");
+        else if (failure is not null)
+            ShowError("윈도우 기본 탐색기로 열 수 없습니다.", failure);
+    }
+
+    private void OnIndex(object? sender, RoutedEventArgs e)
+    {
+        if (ActiveTab is not { CurrentPath: { } path } tab || tab.IsLoading) return;
+        indexCache.Toggle(path, tab);
+        UpdateControls();
+    }
     private void OnAbout(object? sender, RoutedEventArgs e) =>
         Dialogs.Info(this, "NKExplorer 정보", "NKExplorer\nNyanKatSoft\n\n빠르고 유니코드를 지원하는 Windows 파일 관리자");
 
@@ -739,11 +971,14 @@ public sealed partial class MainWindow : Window
         foreach (ExplorerTab tab in tabs.ToArray())
         {
             tab.StateChanged -= OnTabStateChanged;
+            tab.LocationChanged -= OnTabLocationChanged;
             tab.Dispose();
         }
         tabs.Clear();
         activeTab = null;
         ContentHost.Content = null;
+        indexCache.StateChanged -= OnIndexStateChanged;
+        indexCache.Dispose();
     }
 
     private void ShowError(string message, Exception exception) =>

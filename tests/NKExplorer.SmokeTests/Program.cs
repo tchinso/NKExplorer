@@ -13,6 +13,8 @@ using NKExplorer.UI;
 using NKExplorer.Core;
 using NKExplorer.Media;
 using NKExplorer.Shell;
+using Button = Avalonia.Controls.Button;
+using MenuItem = Avalonia.Controls.MenuItem;
 
 namespace NKExplorer.SmokeTests;
 
@@ -34,8 +36,15 @@ internal static class Program
             var cases = new (string Name, Func<string, Task> Run)[]
             {
                 ("Unicode names and long paths", TestUnicodeAndLongPaths),
+                ("Recent directories cache", TestRecentDirectories),
                 ("Dot names and Windows hidden attributes", TestHiddenFiles),
                 ("Snapshot search and sorting", TestSnapshotSearchAndSort),
+                ("Media column sorting", TestMediaColumnSorting),
+                ("Recursive directory index", TestDirectoryIndex),
+                ("Index session cache and invalidation", TestDirectoryIndexCache),
+                ("NTFS acceleration strategy", _ => { NtfsIndexTests.TestIndexStrategy(); return Task.CompletedTask; }),
+                ("NTFS USN and layout parsing", _ => { NtfsIndexTests.TestNtfsVolumeParsing(); return Task.CompletedTask; }),
+                ("NTFS volume pass and fallback", NtfsIndexTests.TestVolumeFallback),
                 ("Cancellation and directory errors", TestCancellationAndErrors),
                 ("Settings Unicode persistence and invalid JSON recovery", TestSettings),
                 ("Settings fallback across profile locations", TestSettingsFallback),
@@ -104,6 +113,39 @@ internal static class Program
         Check(longEntries[0].FullPath == Path.Combine(longDirectory, longName), "Long Unicode path was changed.");
     }
 
+    private static Task TestRecentDirectories(string sandbox)
+    {
+        var recent = new RecentDirectories();
+        for (int index = 0; index < 25; index++)
+            recent.Record(Path.Combine(sandbox, $"folder-{index:D2}"));
+        Check(recent.Items.Count == RecentDirectories.Capacity, "The recent list exceeded its limit.");
+        Check(recent.Items[0] == Path.Combine(sandbox, "folder-24"), "The newest folder was not first.");
+        Check(recent.Items[^1] == Path.Combine(sandbox, "folder-05"), "The oldest folders were not dropped.");
+
+        recent.Record(Path.Combine(sandbox, "folder-10"));
+        Check(recent.Items.Count == RecentDirectories.Capacity && recent.Items[0] == Path.Combine(sandbox, "folder-10"),
+            "Revisiting a folder did not move it to the front.");
+
+        recent.Record(Path.Combine(sandbox, "folder-24") + Path.DirectorySeparatorChar);
+        Check(recent.Items.Count == RecentDirectories.Capacity &&
+            recent.Items[0] == ExplorerTab.NormalizePath(Path.Combine(sandbox, "folder-24")) &&
+            recent.Items.Count(item => string.Equals(item, recent.Items[0], StringComparison.OrdinalIgnoreCase)) == 1,
+            "A trailing separator created a duplicate recent entry.");
+
+        string? root = Path.GetPathRoot(sandbox);
+        if (root is not null)
+        {
+            recent.Record(root);
+            Check(recent.Items[0] == ExplorerTab.NormalizePath(root), "A drive root lost its separator in the recent list.");
+        }
+
+        recent.Record("   ");
+        Check(recent.Items.Count == RecentDirectories.Capacity, "A blank recent path was recorded.");
+        recent.Clear();
+        Check(recent.Items.Count == 0, "Clearing the recent list left entries behind.");
+        return Task.CompletedTask;
+    }
+
     private static async Task TestHiddenFiles(string sandbox)
     {
         string directory = CreateCaseDirectory(sandbox, "hidden");
@@ -159,6 +201,447 @@ internal static class Program
         File.Move(Path.Combine(directory, "日本語.txt"), Path.Combine(directory, "renamed.txt"));
         japanese = await service.FilterAndSortAsync(snapshot, new DirectoryQuery { Filter = "日本", ShowHidden = true });
         Check(japanese.Count == 1 && japanese[0].Name == "日本語.txt", "Filtering unexpectedly reread the directory.");
+    }
+
+    private static async Task TestMediaColumnSorting(string sandbox)
+    {
+        string directory = CreateCaseDirectory(sandbox, "media-sort");
+        DateTimeOffset stamp = new(2024, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        FileEntry Entry(string name, bool isDirectory = false, long length = 0, string? folder = null) =>
+            new(name, Path.Combine(folder ?? directory, name), isDirectory, isDirectory ? 0 : length, stamp,
+                isDirectory ? FileAttributes.Directory : FileAttributes.Normal);
+
+        string otherFolder = Path.Combine(directory, "other");
+        var entries = new List<FileEntry>
+        {
+            Entry("folder-b", isDirectory: true),
+            Entry("folder-a", isDirectory: true),
+            Entry("hd.png", length: 10),
+            Entry("fourk.png", length: 10),
+            Entry("vertical.png", length: 10),
+            Entry("hd-720.png", length: 10),
+            Entry("unknown.png", length: 10),
+            Entry("same.png", length: 10),
+            Entry("same.png", length: 10, folder: otherFolder),
+            Entry("zero.mp3", length: 10),
+            Entry("short.mp3", length: 10),
+            Entry("minute.mp3", length: 10),
+            Entry("hour.mp3", length: 10),
+            Entry("unknown.mp3", length: 10)
+        };
+        string PathOf(string name, string? folder = null) => Path.Combine(folder ?? directory, name);
+
+        var keys = new Dictionary<string, MediaSortKey>(StringComparer.OrdinalIgnoreCase)
+        {
+            [PathOf("hd-720.png")] = new(1280, 720, null),
+            [PathOf("hd.png")] = new(1920, 1080, null),
+            [PathOf("vertical.png")] = new(1080, 1920, null),
+            [PathOf("fourk.png")] = new(3840, 2160, null),
+            [PathOf("same.png")] = new(800, 600, null),
+            [PathOf("same.png", otherFolder)] = new(800, 600, null),
+            [PathOf("zero.mp3")] = new(null, null, 0L),
+            [PathOf("short.mp3")] = new(null, null, TimeSpan.FromSeconds(59).Ticks),
+            [PathOf("minute.mp3")] = new(null, null, TimeSpan.FromMinutes(1).Ticks),
+            [PathOf("hour.mp3")] = new(null, null, TimeSpan.FromHours(1).Ticks)
+        };
+        var folderSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
+        {
+            [PathOf("folder-a")] = 500,
+            [PathOf("folder-b")] = 100
+        };
+        Func<string, long?> sizeOf = path => folderSizes.TryGetValue(path, out long value) ? value : null;
+        var zeroAndUnknown = new List<FileEntry>
+        {
+            Entry("folder-a", isDirectory: true),
+            Entry("folder-b", isDirectory: true),
+            Entry("folder-c", isDirectory: true),
+            Entry("empty.txt", length: 0),
+            Entry("small.txt", length: 5)
+        };
+        var zeroDirectory = PathOf("folder-c");
+        var zeroFile = PathOf("empty.txt");
+        Func<string, long?> zeroSize = path =>
+            path.Equals(PathOf("folder-a"), StringComparison.OrdinalIgnoreCase) ? 0
+            : path.Equals(PathOf("folder-b"), StringComparison.OrdinalIgnoreCase) ? 5
+            : null;
+        var zeroContext = new DirectorySortContext { FolderSize = zeroSize };
+        var service = new DirectoryListingService();
+        async Task<List<string>> ZeroSorted(bool descending) =>
+            (await service.FilterAndSortAsync(zeroAndUnknown, new DirectoryQuery
+            {
+                ShowHidden = true, SortBy = DirectorySortColumn.Size, Descending = descending, SortContext = zeroContext
+            })).Select(entry => entry.Name).ToList();
+        List<string> zeroAscending = await ZeroSorted(false);
+        Check(zeroAscending.Take(3).SequenceEqual(new[] { "folder-a", "folder-b", "folder-c" }) &&
+            zeroAscending.Skip(3).SequenceEqual(new[] { "empty.txt", "small.txt" }),
+            "Size ascending treated an unknown folder total as zero: " + string.Join(",", zeroAscending));
+        List<string> zeroDescending = await ZeroSorted(true);
+        Check(zeroDescending.Take(3).SequenceEqual(new[] { "folder-b", "folder-a", "folder-c" }) &&
+            zeroDescending.Skip(3).SequenceEqual(new[] { "small.txt", "empty.txt" }),
+            "Size descending treated an unknown folder total as zero: " + string.Join(",", zeroDescending));
+        _ = zeroFile;
+        var context = new DirectorySortContext { MediaKeys = keys, FolderSize = sizeOf };
+
+        async Task<List<string>> SortedNames(DirectorySortColumn column, bool descending)
+        {
+            List<FileEntry> sorted = await service.FilterAndSortAsync(entries, new DirectoryQuery
+            {
+                ShowHidden = true,
+                SortBy = column,
+                Descending = descending,
+                SortContext = context
+            });
+            return sorted.Select(entry => entry.Name).ToList();
+        }
+
+        List<string> resolutionAscending = await SortedNames(DirectorySortColumn.Resolution, false);
+        Check(resolutionAscending[0] == "folder-a" && resolutionAscending[1] == "folder-b",
+            "Folders did not stay above files when sorting by resolution.");
+        Check(resolutionAscending.Skip(2).Take(6).SequenceEqual(new[]
+                { "same.png", "same.png", "hd-720.png", "vertical.png", "hd.png", "fourk.png" }),
+            "Resolution ascending did not order by pixel count, width and height: " +
+            string.Join(",", resolutionAscending));
+        Check(resolutionAscending.Skip(8).All(name => name is not ("hd.png" or "hd-720.png" or "fourk.png" or "vertical.png" or "same.png")),
+            "Unknown resolutions were not last.");
+        List<string> resolutionPaths = (await service.FilterAndSortAsync(entries, new DirectoryQuery
+        {
+            ShowHidden = true, SortBy = DirectorySortColumn.Resolution, SortContext = context
+        })).Skip(2).Where(entry => entry.Name == "same.png").Select(entry => entry.FullPath).ToList();
+        Check(resolutionPaths.SequenceEqual(resolutionPaths.OrderBy(path => path, StringComparer.OrdinalIgnoreCase)),
+            "Equal media values and names were not ordered by the full path.");
+
+        List<string> resolutionDescending = await SortedNames(DirectorySortColumn.Resolution, true);
+        Check(resolutionDescending[0] == "folder-a" && resolutionDescending[1] == "folder-b",
+            "Folders did not stay above files in descending resolution order.");
+        Check(resolutionDescending.Skip(2).Take(6).SequenceEqual(new[]
+                { "fourk.png", "hd.png", "vertical.png", "hd-720.png", "same.png", "same.png" }),
+            "Resolution descending did not reverse known values: " + string.Join(",", resolutionDescending));
+        Check(resolutionDescending.Skip(8).All(name => name is not ("hd.png" or "hd-720.png" or "fourk.png" or "vertical.png" or "same.png")),
+            "Unknown resolutions moved away from the end in descending order.");
+
+        List<string> durationAscending = await SortedNames(DirectorySortColumn.Duration, false);
+        Check(durationAscending[0] == "folder-a" && durationAscending[1] == "folder-b",
+            "Folders did not stay above files when sorting by duration.");
+        Check(durationAscending.Skip(2).Take(4).SequenceEqual(new[] { "zero.mp3", "short.mp3", "minute.mp3", "hour.mp3" }),
+            "Duration ascending did not treat zero as known or order 59s, one minute and one hour: " +
+            string.Join(",", durationAscending));
+        List<string> durationDescending = await SortedNames(DirectorySortColumn.Duration, true);
+        Check(durationDescending.Skip(2).Take(4).SequenceEqual(new[] { "hour.mp3", "minute.mp3", "short.mp3", "zero.mp3" }),
+            "Duration descending did not reverse known values: " + string.Join(",", durationDescending));
+        string[] durationOnly = { "zero.mp3", "short.mp3", "minute.mp3", "hour.mp3" };
+        Check(durationAscending.Skip(6).All(name => !durationOnly.Contains(name)) &&
+            durationDescending.Skip(6).All(name => !durationOnly.Contains(name)),
+            "Unknown durations were not at the end in both directions.");
+
+        List<string> sizeAscending = await SortedNames(DirectorySortColumn.Size, false);
+        Check(sizeAscending[0] == "folder-b" && sizeAscending[1] == "folder-a",
+            "Known folder totals were not used for the size column.");
+        List<string> sizeDescending = await SortedNames(DirectorySortColumn.Size, true);
+        Check(sizeDescending[0] == "folder-a" && sizeDescending[1] == "folder-b",
+            "Known folder totals were not reversed in descending size order.");
+    }
+
+    private static async Task TestDirectoryIndex(string sandbox)
+    {
+        string root = CreateCaseDirectory(sandbox, "index-root");
+        string sibling = CreateCaseDirectory(sandbox, "index-root-two");
+        string left = Path.Combine(root, "left");
+        string right = Path.Combine(root, "right");
+        string deep = Path.Combine(root, "A", "B", "C");
+        string empty = Path.Combine(root, "empty");
+        string hiddenFolder = Path.Combine(root, ".hidden");
+        Directory.CreateDirectory(left);
+        Directory.CreateDirectory(right);
+        Directory.CreateDirectory(deep);
+        Directory.CreateDirectory(empty);
+        Directory.CreateDirectory(hiddenFolder);
+        string leftSame = Path.Combine(left, "same.txt");
+        string rightSame = Path.Combine(right, "same.txt");
+        string deepFile = Path.Combine(deep, "deep.txt");
+        string hiddenSecret = Path.Combine(hiddenFolder, "secret.txt");
+        string hiddenAttribute = Path.Combine(root, "attr-hidden.txt");
+        string plain = Path.Combine(root, "plain.txt");
+        await File.WriteAllBytesAsync(leftSame, new byte[3]);
+        await File.WriteAllBytesAsync(rightSame, new byte[5]);
+        await File.WriteAllBytesAsync(deepFile, new byte[7]);
+        await File.WriteAllBytesAsync(hiddenSecret, new byte[11]);
+        await File.WriteAllBytesAsync(hiddenAttribute, new byte[13]);
+        await File.WriteAllBytesAsync(plain, new byte[17]);
+        File.SetAttributes(hiddenAttribute, File.GetAttributes(hiddenAttribute) | FileAttributes.Hidden);
+        await File.WriteAllBytesAsync(Path.Combine(sibling, "outside.txt"), new byte[19]);
+
+        var service = new DirectoryIndexService();
+        DirectoryIndexSnapshot snapshot = await service.BuildAsync(root);
+        Check(snapshot.Root == ExplorerTab.NormalizePath(root), "The index root was not normalized.");
+        Check(snapshot.IsComplete && snapshot.InaccessibleDirectoryCount == 0, "A readable tree was reported as incomplete.");
+        Check(snapshot.FileCount == 6, $"The index captured {snapshot.FileCount} files instead of 6.");
+        Check(snapshot.GetTotalSize(root) == 56, $"The root total was {snapshot.GetTotalSize(root)} instead of 56.");
+        Check(snapshot.GetTotalSize(deep) == 7, "A nested folder total was not the sum of its files.");
+        Check(snapshot.GetTotalSize(empty) == 0, "An empty folder did not report a zero total.");
+        Check(snapshot.IsIndexedFolder(empty) && !snapshot.IsIndexedFolder(sibling),
+            "The index reported a folder outside its root as indexed.");
+
+        List<FileEntry> same = snapshot.Search(root, "same", showHidden: false);
+        Check(same.Count == 2 && same.Select(entry => entry.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals([leftSame, rightSame]),
+            "Recursive search did not find both same-named files.");
+        Check(same.All(entry => entry.FullPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)),
+            "Search returned an entry outside the indexed root.");
+        Check(snapshot.Search(root, "outside", showHidden: true).Count == 0,
+            "Search read a sibling folder with a similar prefix.");
+        List<FileEntry> scoped = snapshot.Search(left, "same", showHidden: false);
+        Check(scoped.Count == 1 && scoped[0].FullPath == leftSame, "Search leaked outside its current directory.");
+        Check(snapshot.Search(left, "deep", showHidden: true).Count == 0, "A descendant of another branch was found.");
+
+        Check(snapshot.Search(root, "secret", showHidden: false).Count == 0,
+            "A file below a dot-prefixed folder was shown with hidden files disabled.");
+        Check(snapshot.Search(root, "secret", showHidden: true).Count == 1,
+            "Hidden search did not find the file below the hidden folder.");
+        Check(snapshot.Search(hiddenFolder, "secret", showHidden: false).Count == 1,
+            "The search root itself was treated as a hidden condition.");
+        Check(snapshot.Search(root, "hidden", showHidden: false).Count == 0 &&
+            snapshot.Search(root, "hidden", showHidden: true).Count == 2,
+            "Hidden and system entries were not filtered by the index search.");
+
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            await CheckCancelled(() => service.BuildAsync(root, null, cancelled.Token));
+        }
+
+        // A synthetic tree exercises unreadable folders, reparse points and cancellation.
+        const string fakeRoot = @"C:\index-test-root";
+        string fakeGood = Path.Combine(fakeRoot, "good");
+        string fakeDenied = Path.Combine(fakeRoot, "denied");
+        string fakeLink = Path.Combine(fakeRoot, "link");
+        DateTimeOffset stamp = new(2024, 5, 1, 12, 0, 0, TimeSpan.Zero);
+        int linkReads = 0;
+        int calls = 0;
+        var fake = new DirectoryIndexService((path, token) =>
+        {
+            calls++;
+            if (string.Equals(path, fakeRoot, StringComparison.OrdinalIgnoreCase))
+                return
+                [
+                    new FileEntry("ok.txt", Path.Combine(fakeRoot, "ok.txt"), false, 10, stamp, FileAttributes.Normal),
+                    new FileEntry("good", fakeGood, true, 0, stamp, FileAttributes.Directory),
+                    new FileEntry("denied", fakeDenied, true, 0, stamp, FileAttributes.Directory),
+                    new FileEntry("link", fakeLink, true, 0, stamp, FileAttributes.Directory | FileAttributes.ReparsePoint)
+                ];
+            if (string.Equals(path, fakeGood, StringComparison.OrdinalIgnoreCase))
+                return [new FileEntry("good.txt", Path.Combine(fakeGood, "good.txt"), false, 20, stamp, FileAttributes.Normal)];
+            if (string.Equals(path, fakeDenied, StringComparison.OrdinalIgnoreCase))
+                throw new UnauthorizedAccessException("denied");
+            if (string.Equals(path, fakeLink, StringComparison.OrdinalIgnoreCase))
+            {
+                linkReads++;
+                return [];
+            }
+            throw new DirectoryNotFoundException(path);
+        });
+        DirectoryIndexSnapshot partial = await fake.BuildAsync(fakeRoot);
+        Check(partial.IsComplete == false && partial.InaccessibleDirectoryCount == 1,
+            "An unreadable child folder did not make the totals incomplete.");
+        Check(partial.GetTotalSize(fakeGood) == 20, "A readable child folder lost its total.");
+        Check(partial.GetTotalSize(fakeDenied) is null && partial.GetTotalSize(fakeRoot) is null,
+            "An incomplete folder reported an exact total.");
+        Check(partial.GetTotalSize(fakeLink) is null && linkReads == 0,
+            "A reparse-point folder was followed or reported a total.");
+        Check(partial.IsIndexedFolder(fakeRoot) && partial.IsIndexedFolder(fakeGood) &&
+            !partial.IsIndexedFolder(fakeDenied) && !partial.IsIndexedFolder(fakeLink),
+            "A failed child folder was reported as an indexed folder with searchable coverage.");
+
+        using var duringBuild = new CancellationTokenSource();
+        int cancellationCalls = 0;
+        var cancelling = new DirectoryIndexService((path, token) =>
+        {
+            cancellationCalls++;
+            duringBuild.Cancel();
+            token.ThrowIfCancellationRequested();
+            return [];
+        });
+        await CheckCancelled(() => cancelling.BuildAsync(fakeRoot, null, duringBuild.Token));
+        Check(cancellationCalls >= 1, "The cancelling reader was never called.");
+    }
+
+    private static async Task TestDirectoryIndexCache(string sandbox)
+    {
+        string root = CreateCaseDirectory(sandbox, "index-cache");
+        await File.WriteAllBytesAsync(Path.Combine(root, "one.txt"), new byte[3]);
+        string child = Path.Combine(root, "child");
+        Directory.CreateDirectory(child);
+        await File.WriteAllBytesAsync(Path.Combine(child, "two.txt"), new byte[4]);
+        var service = new DirectoryIndexService();
+        DirectoryIndexSnapshot snapshot = await service.BuildAsync(root);
+
+        int builds = 0;
+        var cache = new DirectoryIndexCache(action => action(),
+            (path, progress, token) =>
+            {
+                Interlocked.Increment(ref builds);
+                return Task.FromResult(snapshot);
+            }) { };
+        try
+        {
+            Check(builds == 0 && cache.FindFor(root) is null && cache.GetFolderSize(child) is null,
+                "The index was built or queried before the user requested it.");
+            cache.Toggle(root, null);
+            bool ready = await WaitForAsync(() => !cache.IsRunning && cache.FindFor(root) is not null,
+                TimeSpan.FromSeconds(20));
+            Check(ready, "The requested index was never published.");
+            Check(builds == 1, $"The index builder ran {builds} times for one request.");
+            Check(cache.GetFolderSize(root) == 7 && cache.GetFolderSize(child) == 4,
+                "Published folder totals did not match the tree.");
+            Check(cache.LastResult is { Outcome: DirectoryIndexOutcome.Completed, MissingCount: 0, PointInTime: false },
+                "A successful index did not report completion.");
+            Check(cache.IsPointInTime(root) == false, "A watched index was reported as point-in-time.");
+
+            // A published root is discarded when a change below it is observed.
+            await File.WriteAllBytesAsync(Path.Combine(child, "three.txt"), new byte[5]);
+            bool invalidated = await WaitForAsync(() => cache.FindFor(root) is null &&
+                cache.LastResult?.Outcome == DirectoryIndexOutcome.Invalidated, TimeSpan.FromSeconds(15));
+            Check(invalidated, "A changed indexed folder was not invalidated.");
+            Check(cache.GetFolderSize(child) is null && cache.WasInvalidatedUnder(child),
+                "An invalidated index kept folder totals or forgot the invalidation.");
+        }
+        finally
+        {
+            cache.Dispose();
+        }
+
+        // A snapshot from a location that cannot be watched is point-in-time
+        // and is dropped by a manual refresh.
+        DirectoryIndexCache.WatcherDisabledForTests = true;
+        try
+        {
+            var pointInTimeCache = new DirectoryIndexCache(action => action(),
+                (path, progress, token) => Task.FromResult(snapshot));
+            try
+            {
+                pointInTimeCache.Toggle(root, null);
+                bool ready = await WaitForAsync(() => !pointInTimeCache.IsRunning &&
+                    pointInTimeCache.FindFor(root) is not null, TimeSpan.FromSeconds(20));
+                Check(ready && pointInTimeCache.IsPointInTime(root),
+                    "A location without a watcher was not reported as point-in-time.");
+                pointInTimeCache.InvalidatePointInTime(child);
+                Check(pointInTimeCache.FindFor(root) is null &&
+                    pointInTimeCache.LastResult?.Outcome == DirectoryIndexOutcome.Invalidated,
+                    "A manual refresh did not invalidate the point-in-time snapshot.");
+            }
+            finally
+            {
+                pointInTimeCache.Dispose();
+            }
+        }
+        finally
+        {
+            DirectoryIndexCache.WatcherDisabledForTests = false;
+        }
+
+        // Cancellation posted after a successful build must not replace the old snapshot.
+        var queued = new Queue<Action>();
+        string raceRoot = CreateCaseDirectory(sandbox, "index-race");
+        await File.WriteAllBytesAsync(Path.Combine(raceRoot, "one.txt"), new byte[3]);
+        var raceSnapshot = await service.BuildAsync(raceRoot);
+        int raceBuilds = 0;
+        var raceCache = new DirectoryIndexCache(action => queued.Enqueue(action), (path, progress, token) =>
+        {
+            raceBuilds++;
+            return Task.FromResult(raceSnapshot);
+        });
+        try
+        {
+            raceCache.Toggle(raceRoot, null);
+            Check(await WaitForAsync(() => queued.Count > 0 && raceBuilds == 1, TimeSpan.FromSeconds(10)),
+                "The racing build did not post its commit.");
+            raceCache.Toggle(raceRoot, null);
+            while (queued.Count > 0) queued.Dequeue()();
+            Check(raceCache.FindFor(raceRoot) is null &&
+                raceCache.LastResult?.Outcome == DirectoryIndexOutcome.Cancelled,
+                "A commit queued before cancellation was published.");
+        }
+        finally
+        {
+            raceCache.Dispose();
+        }
+
+        // Cancellation during the reverse aggregation must abort the build.
+        using var aggregateCancel = new CancellationTokenSource();
+        int aggregateCalls = 0;
+        int aggregateFiles = 0;
+        var aggregateService = new DirectoryIndexService((path, token) =>
+        {
+            aggregateCalls++;
+            if (aggregateCalls > 6) aggregateCancel.Cancel();
+            return
+            [
+                new FileEntry("child", Path.Combine(path, "child"), true, 0, default, FileAttributes.Directory),
+                new FileEntry($"f{aggregateFiles++}.bin", Path.Combine(path, $"f{aggregateFiles}.bin"), false, 1, default, FileAttributes.Normal)
+            ];
+        });
+        await CheckCancelled(() => aggregateService.BuildAsync(@"C:\index-aggregate-root", null, aggregateCancel.Token));
+
+        // Cancelling a reindex keeps the previous published snapshot.
+        int slowBuilds = 0;
+        var cancelCache = new DirectoryIndexCache(action => action(), async (path, progress, token) =>
+        {
+            if (Interlocked.Increment(ref slowBuilds) == 1) return snapshot;
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return snapshot;
+        });
+        try
+        {
+            cancelCache.Toggle(root, null);
+            Check(await WaitForAsync(() => !cancelCache.IsRunning && cancelCache.FindFor(root) is not null,
+                TimeSpan.FromSeconds(20)), "The first index was not published.");
+            cancelCache.Toggle(root, null);
+            Check(await WaitForAsync(() => slowBuilds == 2 && cancelCache.IsRunning, TimeSpan.FromSeconds(10)),
+                "The reindex did not start.");
+            cancelCache.Toggle(root, null);
+            Check(await WaitForAsync(() => !cancelCache.IsRunning &&
+                cancelCache.LastResult?.Outcome == DirectoryIndexOutcome.Cancelled, TimeSpan.FromSeconds(20)),
+                "Cancelling the reindex did not settle.");
+            Check(cancelCache.FindFor(root) is not null, "Cancelling a reindex discarded the previous snapshot.");
+        }
+        finally
+        {
+            cancelCache.Dispose();
+        }
+
+        // Only three roots are kept, most recent first.
+        var roots = new List<string>();
+        for (int index = 0; index < 4; index++)
+        {
+            string folder = CreateCaseDirectory(sandbox, $"index-mru-{index}");
+            await File.WriteAllBytesAsync(Path.Combine(folder, "file.txt"), new byte[3 + index]);
+            roots.Add(folder);
+        }
+        var mruCache = new DirectoryIndexCache(action => action(), async (path, progress, token) =>
+            await service.BuildAsync(path, progress, token));
+        try
+        {
+            foreach (string folder in roots.Take(3))
+            {
+                mruCache.Toggle(folder, null);
+                Check(await WaitForAsync(() => !mruCache.IsRunning && mruCache.FindFor(folder) is not null,
+                    TimeSpan.FromSeconds(20)), $"The index for {folder} was not published.");
+            }
+            Check(mruCache.FindForUse(roots[0]) is not null, "Recent use did not find the existing root.");
+            // Passive status and size lookups must not reorder the cache.
+            _ = mruCache.FindFor(roots[1]);
+            _ = mruCache.GetFolderSize(roots[2]);
+            mruCache.Toggle(roots[3], null);
+            Check(await WaitForAsync(() => !mruCache.IsRunning && mruCache.FindFor(roots[3]) is not null,
+                TimeSpan.FromSeconds(20)), "The fourth index was not published.");
+            Check(mruCache.FindFor(roots[1]) is null,
+                "The least recently used root was not evicted.");
+            Check(mruCache.FindFor(roots[0]) is not null && mruCache.FindFor(roots[2]) is not null,
+                "Passive lookups or a wrong policy evicted a recently used root.");
+        }
+        finally
+        {
+            mruCache.Dispose();
+        }
     }
 
     private static async Task TestCancellationAndErrors(string sandbox)
@@ -905,6 +1388,56 @@ internal static class Program
                             "The retained icon changed size after reloading the folder.");
                         image = tab.Preview.AllEntries.Single(entry => entry.Name == imageName);
 
+                        // The six column headers are clickable; media columns collect the
+                        // metadata for every shown file before replacing the list once.
+                        tab.SelectAll();
+                        Dispatcher.UIThread.RunJobs();
+                        var resolutionHeader = tab.Preview.FindControl<Button>("ResolutionHeader");
+                        var durationHeader = tab.Preview.FindControl<Button>("DurationHeader");
+                        var nameHeader = tab.Preview.FindControl<Button>("NameHeader");
+                        Check(resolutionHeader is not null && durationHeader is not null && nameHeader is not null,
+                            "A media column header was not found.");
+                        resolutionHeader!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        bool resolutionSorted = await WaitForAsync(() => tab.SortColumn == 4 && !tab.SortDescending &&
+                            tab.ItemCount == names.Length && resolutionHeader.Content is string arrow && arrow.EndsWith('▲'),
+                            TimeSpan.FromSeconds(20));
+                        Check(resolutionSorted, "Clicking the resolution header did not sort by resolution.");
+                        Check(DisplayedPreviews(tab).First().Name == imageName,
+                            "The only file with a known resolution was not first in ascending resolution order.");
+                        Check(resolutionHeader.Content is string ascendingResolution && ascendingResolution.EndsWith('▲'),
+                            "The resolution header did not show an ascending arrow.");
+                        Check(tab.SelectedCount == names.Length, "Sorting by resolution lost the selection.");
+
+                        resolutionHeader.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        bool resolutionDescending = await WaitForAsync(() => tab.SortColumn == 4 && tab.SortDescending &&
+                            tab.ItemCount == names.Length && resolutionHeader.Content is string arrow && arrow.EndsWith('▼'),
+                            TimeSpan.FromSeconds(20));
+                        Check(resolutionDescending, "Clicking the resolution header again did not reverse the order.");
+                        Check(resolutionHeader.Content is string descendingResolution && descendingResolution.EndsWith('▼'),
+                            "The resolution header did not show a descending arrow.");
+                        Check(DisplayedPreviews(tab).First().Name == imageName,
+                            "Unknown resolutions moved before the known resolution in descending order.");
+
+                        durationHeader!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        bool durationSorted = await WaitForAsync(() => tab.SortColumn == 5 && !tab.SortDescending &&
+                            tab.ItemCount == names.Length && durationHeader.Content is string arrow && arrow.EndsWith('▲'),
+                            TimeSpan.FromSeconds(20));
+                        Check(durationSorted, "Clicking the duration header did not sort by duration.");
+                        Check(durationHeader.Content is string ascendingDuration && ascendingDuration.EndsWith('▲'),
+                            "The duration header did not show an ascending arrow.");
+
+                        nameHeader!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        bool nameSorted = await WaitForAsync(() => tab.SortColumn == 0 && !tab.SortDescending &&
+                            tab.ItemCount == names.Length && nameHeader.Content is string arrow && arrow.EndsWith('▲'),
+                            TimeSpan.FromSeconds(20));
+                        Check(nameSorted, "Clicking the name header did not restore the name order.");
+                        Check(tab.SelectedCount == names.Length, "Returning to the name column lost the selection.");
+                        image = tab.Preview.AllEntries.Single(entry => entry.Name == imageName);
+
                         // Disposing a cache must not destroy a bitmap that is still referenced.
                         var temporaryCache = new PreviewImageCache(1);
                         Avalonia.Media.IImage? detachedIcon = null;
@@ -986,10 +1519,89 @@ internal static class Program
                         tab.SetTileView(false);
                         Dispatcher.UIThread.RunJobs();
 
+                        // An explicit index turns the active search recursive, while plain
+                        // navigation, filtering and reloading never start one.
+                        string indexRoot = CreateCaseDirectory(sandbox, "index-ui");
+                        string indexChild = Path.Combine(indexRoot, "하위");
+                        Directory.CreateDirectory(indexChild);
+                        await File.WriteAllBytesAsync(Path.Combine(indexRoot, "root.txt"), new byte[1]);
+                        await File.WriteAllBytesAsync(Path.Combine(indexChild, "child.txt"), new byte[5]);
+                        DirectoryIndexSnapshot indexed = await new DirectoryIndexService().BuildAsync(indexRoot);
+                        int indexBuilds = 0;
+                        var indexCache = new DirectoryIndexCache(action => Dispatcher.UIThread.Post(action),
+                            (path, progress, token) =>
+                            {
+                                Interlocked.Increment(ref indexBuilds);
+                                return Task.FromResult(indexed);
+                            });
+                        ExplorerTab? indexTab = null;
+                        Window? indexWindow = null;
+                        try
+                        {
+                            indexTab = new ExplorerTab(false, action => Dispatcher.UIThread.Post(action), 1, indexCache);
+                            indexWindow = new Window
+                            {
+                                Width = 720,
+                                Height = 460,
+                                ShowInTaskbar = false,
+                                Content = indexTab.Preview
+                            };
+                            indexWindow.Show();
+                            await indexTab.NavigateAsync(indexRoot);
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexBuilds == 0, "Normal navigation started an index.");
+                            int locationChanges = 0;
+                            indexTab.LocationChanged += (_, _) => locationChanges++;
+                            await indexTab.ReloadAsync();
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexBuilds == 0, "A manual reload started an index.");
+                            Check(locationChanges == 0, "Reloading a folder reported a location change.");
+                            await indexTab.SetFilterAsync("child");
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.ItemCount == 0, "A direct search unexpectedly found a descendant before indexing.");
+                            Check(indexBuilds == 0, "A direct search started an index.");
+                            Check(locationChanges == 0, "Filtering a folder reported a location change.");
+                            await indexTab.NavigateAsync(Path.Combine(indexRoot, "missing-folder"));
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.Error is not null && locationChanges == 0,
+                                "A failed navigation reported a location change.");
+                            await indexTab.ReloadAsync();
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.Error is null, "Reloading did not recover from the failed navigation.");
+
+                            indexCache.Toggle(indexRoot, indexTab);
+                            Check(await WaitForAsync(() => !indexCache.IsRunning &&
+                                indexCache.FindFor(indexRoot) is not null, TimeSpan.FromSeconds(20)),
+                                "The UI index was not published.");
+                            Check(await WaitForAsync(() => indexTab.ItemCount == 1 &&
+                                indexTab.Preview.AllEntries.Any(preview => preview.Entry.Name == "child.txt"),
+                                TimeSpan.FromSeconds(10)), "A finished index was not applied to the active search.");
+                            Check(indexBuilds == 1, $"The index builder ran {indexBuilds} times instead of once.");
+
+                            await indexTab.SetFilterAsync(string.Empty);
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.ItemCount == 2, "Clearing the search did not return the direct listing.");
+                            EntryPreview folderPreview = indexTab.Preview.AllEntries.Single(preview => preview.Entry.IsDirectory);
+                            Check(folderPreview.SizeText == Formatting.Size(5),
+                                $"The indexed folder showed '{folderPreview.SizeText}' instead of 5 B.");
+                            Check(folderPreview.DetailText.Contains(Formatting.Size(5), StringComparison.Ordinal),
+                                "The tile detail did not include the folder total.");
+                            Check(indexCache.GetFolderSize(indexRoot) == 6,
+                                "The current folder total was not available.");
+                            Check(indexBuilds == 1, "Browsing an indexed folder started another build.");
+                        }
+                        finally
+                        {
+                            indexCache.Dispose();
+                            try { indexWindow?.Close(); } catch (Exception) { }
+                            indexTab?.Dispose();
+                            Dispatcher.UIThread.RunJobs();
+                        }
+
                         // Generated shell commands are a MenuItem subclass. Without the base
                         // style key the Fluent theme supplies no template, which is the
                         // reported empty line in "더 보기".
-                        var favoriteItem = new ShellContextMenu.FavoriteMenuItem("속성", () => { });
+                        var favoriteItem = new ShellContextMenu.FavoriteMenuItem("속성");
                         menuHost = new Window
                         {
                             Width = 320,
@@ -1011,6 +1623,8 @@ internal static class Program
                             "A generated context-menu item measured no header area.");
                         Check(favoriteItem.Header is "속성",
                             "A generated context-menu item lost its Unicode header.");
+                        await TestWindowsExplorerLauncherAsync();
+                        TestContextMenuFavorites();
                         menuHost.Close();
                         menuHost = null;
 
@@ -1025,6 +1639,23 @@ internal static class Program
                             string.Equals(starredWindow.ActiveTab?.CurrentPath, favoriteDirectory, StringComparison.OrdinalIgnoreCase),
                             TimeSpan.FromSeconds(20));
                         Check(favoriteReady, "The starred window did not open the folder.");
+                        Check(starredWindow.RecentItems.Contains(favoriteDirectory, StringComparer.OrdinalIgnoreCase),
+                            "The opened folder was not in the in-memory recent list.");
+                        Check(starredWindow.SidebarSectionOrder().SequenceEqual(
+                                new[] { "즐겨찾기", "최근", "빠른 접근", "드라이브" }),
+                            "The sidebar sections are not in the requested order.");
+                        var sidebar = starredWindow.FindControl<StackPanel>("Sidebar");
+                        var recentToggle = sidebar?.Children.OfType<Avalonia.Controls.Button>().FirstOrDefault(button =>
+                            Avalonia.Automation.AutomationProperties.GetName(button) == "최근");
+                        Check(recentToggle is not null, "The recent section toggle was not found.");
+                        recentToggle!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        Check(!starredWindow.RecentExpanded && !starredWindow.RecentListVisible,
+                            "The recent section did not collapse.");
+                        recentToggle.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+                        Dispatcher.UIThread.RunJobs();
+                        Check(starredWindow.RecentExpanded && starredWindow.RecentListVisible,
+                            "The recent section did not expand again.");
                         Avalonia.Controls.Button? star = starredWindow.FindControl<Avalonia.Controls.Button>("FavoriteButton");
                         Check(star is not null, "The favorite button was not found.");
                         star!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
@@ -1049,6 +1680,9 @@ internal static class Program
                         Avalonia.Controls.Button? restoredStar = restoredWindow.FindControl<Avalonia.Controls.Button>("FavoriteButton");
                         Check(restoredStar is not null && restoredStar.Classes.Contains("starred"),
                             "The favorite did not survive reopening the window.");
+                        Check(restoredWindow.RecentItems.Count == 1 &&
+                            restoredWindow.RecentItems[0] == ExplorerTab.NormalizePath(favoriteDirectory),
+                            "The window-scoped recent list was persisted or shared with another window.");
                     }
                     catch (Exception error)
                     {
@@ -1162,6 +1796,188 @@ internal static class Program
             $"{directory}: the displayed entries do not match the folder contents.");
         Check(displayed.All(preview => tab.Preview.AllEntries.Contains(preview)),
             $"{directory}: a displayed entry still comes from a previous folder.");
+    }
+
+    /// <summary>Verifies the ShellExecuteEx launcher contract, STA execution and in-flight guard.</summary>
+    private static async Task TestWindowsExplorerLauncherAsync()
+    {
+        string[] accepted =
+        [
+            @"C:\Users\Example\Documents",
+            @"C:\Users\한글 사용자\日本語 폴더\🚀",
+            @"C:\Temp\a, b & c (d)\folder",
+            @"C:\",
+            @"C:\folder with trailing\",
+            @"\\server\share\",
+            @"\\server\share\dir with space"
+        ];
+        foreach (string path in accepted)
+            Check(WindowsExplorerLauncher.ValidateFolderPath(path) == path,
+                $"A valid Explorer path changed before the COM call: {path}");
+
+        foreach (string invalid in new[] { "relative\\folder", "C:\\bad\\\"quoted", "C:\\bad\\\nline", "C:\\bad\\\rline", "C:\\bad\\" + (char)0 + "quoted", "   ", "" })
+        {
+            bool rejected = false;
+            try { _ = WindowsExplorerLauncher.ValidateFolderPath(invalid); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, $"An invalid Explorer path was accepted: {invalid}");
+        }
+
+        string expected = @"C:\Users\한글 사용자\日本語 폴더\🚀";
+        WindowsExplorerLauncher.ShellExecuteInfo info = WindowsExplorerLauncher.CreateExecuteInfo(expected);
+        Check(info.cbSize == (uint)Marshal.SizeOf<WindowsExplorerLauncher.ShellExecuteInfo>() && info.cbSize == 112,
+            $"The SHELLEXECUTEINFOW size was {info.cbSize} instead of 112.");
+        Check(info.fMask == (0x100u | 0x400u), "The ShellExecuteEx mask changed.");
+        Check(info.lpVerb == "explore" && info.lpFile == expected && info.lpParameters is null &&
+            info.lpDirectory is null && info.nShow == 1, "The ShellExecuteEx request changed the folder or verb.");
+        Check(info.hwnd == IntPtr.Zero, "The ShellExecuteEx request passed an owner window.");
+
+        string? captured = null;
+        int calls = 0;
+        ApartmentState apartment = ApartmentState.Unknown;
+        await WindowsExplorerLauncher.OpenAsync(expected, path =>
+        {
+            captured = path;
+            calls++;
+            apartment = Thread.CurrentThread.GetApartmentState();
+        });
+        Check(calls == 1 && captured == expected, "The Shell launcher did not deliver the validated path exactly once.");
+        Check(apartment == ApartmentState.STA, "The Shell explore call did not run on an STA thread.");
+        Check(!WindowsExplorerLauncher.IsExecuting, "The launcher stayed busy after a successful request.");
+
+        bool propagated = false;
+        try
+        {
+            await WindowsExplorerLauncher.OpenAsync(expected, _ => throw new InvalidOperationException("shell failure"));
+        }
+        catch (InvalidOperationException error) when (error.Message == "shell failure")
+        {
+            propagated = true;
+        }
+        Check(propagated, "A Shell launcher worker failure was not propagated to the caller.");
+        Check(!WindowsExplorerLauncher.IsExecuting, "The launcher stayed busy after a failed request.");
+
+        bool rejectedBeforeThread = false;
+        try { await WindowsExplorerLauncher.OpenAsync("relative\\folder", _ => { }); }
+        catch (ArgumentException) { rejectedBeforeThread = true; }
+        Check(rejectedBeforeThread, "An invalid path reached the Shell launcher worker.");
+
+        // Timeout and single-in-flight behavior.
+        using var gate = new ManualResetEventSlim(false);
+        bool timedOut = false;
+        try
+        {
+            await WindowsExplorerLauncher.OpenAsync(expected, _ => gate.Wait(TimeSpan.FromSeconds(5)),
+                TimeSpan.FromMilliseconds(150));
+        }
+        catch (TimeoutException) { timedOut = true; }
+        Check(timedOut, "A slow native launch did not time out.");
+        Check(WindowsExplorerLauncher.IsExecuting, "A timed-out launch released the in-flight guard too early.");
+        bool secondRejected = false;
+        try { await WindowsExplorerLauncher.OpenAsync(expected, _ => { }, TimeSpan.FromSeconds(1)); }
+        catch (InvalidOperationException) { secondRejected = true; }
+        Check(secondRejected, "A second request started while the first was still in flight.");
+        gate.Set();
+        Check(await WaitForAsync(() => !WindowsExplorerLauncher.IsExecuting, TimeSpan.FromSeconds(10)),
+            "The timed-out worker never finished.");
+        int finished = 0;
+        await WindowsExplorerLauncher.OpenAsync(expected, _ => finished++, TimeSpan.FromSeconds(2));
+        Check(finished == 1 && !WindowsExplorerLauncher.IsExecuting,
+            "The launcher did not accept a new request after the previous worker finished.");
+
+        // Two sequential requests both run, and a COM initialization failure keeps its HRESULT.
+        await WindowsExplorerLauncher.OpenAsync(expected, _ => finished++, TimeSpan.FromSeconds(2));
+        Check(finished == 2 && !WindowsExplorerLauncher.IsExecuting, "A consecutive launcher request did not run.");
+        int comHresult = unchecked((int)0x800401F0); // CO_E_NOTINITIALIZED
+        bool comPropagated = false;
+        try
+        {
+            await WindowsExplorerLauncher.OpenAsync(expected,
+                _ => Marshal.ThrowExceptionForHR(comHresult), TimeSpan.FromSeconds(2));
+        }
+        catch (COMException error) when (error.HResult == comHresult)
+        {
+            comPropagated = true;
+        }
+        Check(comPropagated && !WindowsExplorerLauncher.IsExecuting,
+            "A COM initialization failure lost its HRESULT or left the launcher busy.");
+    }
+
+    /// <summary>Verifies the star tree, toggles, synchronization and command separation without a shell.</summary>
+    private static void TestContextMenuFavorites()
+    {
+        ShellMenuEntry Leaf(string key, string text, uint command, bool enabled = true, bool check = false) =>
+            new(key, text, command, enabled, check, Array.Empty<ShellMenuEntry>());
+
+        var favorites = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "label:favorites", "verb:properties" };
+        int saves = 0, commands = 0, originals = 0;
+        var builder = new ShellContextMenu.ShellMenuBuilder(favorites, () => saves++,
+            _ => commands++, () => originals++);
+        var entries = new List<ShellMenuEntry>
+        {
+            Leaf("verb:open", "열기", 1),
+            new("label:favorites", "즐겨찾기", 2, true, false,
+                [Leaf("verb:properties", "속성", 9), Leaf("verb:disabled", "사용 안 함", 10, enabled: false)]),
+            Leaf("verb:open", "열기 (중복)", 3),
+            ShellMenuEntry.Separator,
+            new("label:send", "보내기", null, true, false, [Leaf("label:send-to", "문서", 4)])
+        };
+
+        List<MenuItem> rootItems = builder.Build(entries);
+        Check(rootItems.Count == 3, $"The root menu showed {rootItems.Count} items instead of favorites plus '더 보기'.");
+        var rootFavorite = rootItems[0] as ShellContextMenu.FavoriteMenuItem;
+        var rootProperties = rootItems[1] as ShellContextMenu.FavoriteMenuItem;
+        Check(rootFavorite is { HasStar: false } &&
+            string.Equals(rootFavorite.Header as string, "즐겨찾기", StringComparison.Ordinal),
+            "A root favorite gained a star or lost its header.");
+        Check(rootProperties is { HasStar: false } &&
+            string.Equals(rootProperties.Header as string, "속성", StringComparison.Ordinal),
+            "A nested root favorite gained a star or lost its header.");
+        Check(rootItems[2] is MenuItem { Header: "더 보기" }, "The '더 보기' submenu was not last.");
+
+        var more = (MenuItem)rootItems[2];
+        List<MenuItem> moreItems = more.Items.OfType<MenuItem>().ToList();
+        Check(moreItems.Count == 5, $"The '더 보기' menu showed {moreItems.Count} shell items instead of 5.");
+        Check(moreItems[0] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: false },
+            "An unregistered command did not show an empty star.");
+        Check(moreItems[1] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: true },
+            "A registered command was not re-exposed with a filled star.");
+        Check(moreItems[2] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: false },
+            "A duplicate-key command lost its star or state.");
+        Check(moreItems[3] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: false },
+            "A submenu parent did not show a star.");
+        var disabled = ((MenuItem)moreItems[1]).Items.OfType<MenuItem>()
+            .OfType<ShellContextMenu.FavoriteMenuItem>().Single(item => (string)item.Header! == "사용 안 함");
+        Check(disabled is { HasStar: true, ShellEnabled: false, IsEnabled: true },
+            "A disabled shell command lost its interactive, unstarred state.");
+        Check(more.Items.OfType<Separator>().Count() == 2 &&
+            more.Items[^1] is MenuItem { Header: "Windows 원본 메뉴" },
+            "Separators or the original Windows menu were misplaced.");
+        Check(more.Items[^1] is not ShellContextMenu.FavoriteMenuItem,
+            "The original Windows menu gained a favorite star.");
+
+        moreItems[0].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        Check(commands == 1, "Clicking a like-any command did not invoke it exactly once.");
+        builder.ToggleFavorite("verb:open");
+        Check(saves == 1 && commands == 1 && favorites.Contains("verb:open"),
+            "Toggling a star invoked the shell command or saved more than once.");
+        Check(((ShellContextMenu.FavoriteMenuItem)moreItems[0]).IsStarred &&
+            ((ShellContextMenu.FavoriteMenuItem)moreItems[2]).IsStarred,
+            "Duplicate keys were not synchronized to the filled star.");
+        builder.ToggleFavorite("verb:open");
+        Check(saves == 2 && !favorites.Contains("verb:open") &&
+            !((ShellContextMenu.FavoriteMenuItem)moreItems[0]).IsStarred &&
+            !((ShellContextMenu.FavoriteMenuItem)moreItems[2]).IsStarred,
+            "Unstarring did not clear every duplicate star.");
+
+        disabled.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        Check(commands == 1, "A disabled shell command was invoked from the menu.");
+        builder.ToggleFavorite("verb:disabled");
+        Check(saves == 3 && commands == 1 && favorites.Contains("verb:disabled") && disabled.IsStarred,
+            "A disabled shell command could not be starred.");
+
+        ((MenuItem)more.Items[more.Items.Count - 1]!).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        Check(originals == 1, "The original Windows menu action was not invoked.");
     }
 
     private static async Task<string> CheckCancelledNativeMenuAsync(string directory)

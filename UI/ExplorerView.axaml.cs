@@ -236,13 +236,16 @@ public sealed partial class ExplorerView : UserControl
 
     internal void ApplySortIndicator(int column, bool descending)
     {
-        (NameHeader.Content, ModifiedHeader.Content, TypeHeader.Content, SizeHeader.Content) =
-            ("이름", "수정한 날짜", "유형", "크기");
+        (NameHeader.Content, ModifiedHeader.Content, TypeHeader.Content, SizeHeader.Content,
+            ResolutionHeader.Content, DurationHeader.Content) =
+            ("이름", "수정한 날짜", "유형", "크기", "해상도", "재생 시간");
         Button? target = column switch
         {
             1 => ModifiedHeader,
             2 => TypeHeader,
             3 => SizeHeader,
+            4 => ResolutionHeader,
+            5 => DurationHeader,
             _ => NameHeader
         };
         target.Content = target.Content + (descending ? "  ▼" : "  ▲");

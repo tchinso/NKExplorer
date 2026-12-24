@@ -8,6 +8,7 @@ internal sealed class ExplorerTab : IDisposable
 {
     private readonly DirectoryListingService listing = new();
     private readonly PreviewImageCache cache;
+    private readonly DirectoryIndexCache? indexCache;
     private readonly List<string> history = [];
     private readonly DispatcherTimer refreshTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     private readonly Action<Action> post;
@@ -23,20 +24,28 @@ internal sealed class ExplorerTab : IDisposable
     private bool descending;
     private bool showHidden;
     private bool tileView;
+    private bool collectingMetadata;
     private bool closing;
 
-    public ExplorerTab(bool showHiddenFiles, Action<Action> post, double renderScale = 1)
+    public ExplorerTab(bool showHiddenFiles, Action<Action> post, double renderScale = 1,
+        DirectoryIndexCache? indexCache = null)
     {
         this.post = post;
+        this.indexCache = indexCache;
         showHidden = showHiddenFiles;
         cache = new PreviewImageCache(renderScale);
         Preview = new ExplorerView { Cache = cache };
+        if (indexCache is not null) indexCache.SnapshotsChanged += OnIndexSnapshotsChanged;
         Preview.SelectionChanged += (_, _) => StateChanged?.Invoke(this);
         Preview.ActivateRequested += (_, _) => ActivateSelection?.Invoke(this);
         Preview.ContextMenuRequested += (_, request) => ContextMenuRequested?.Invoke(this, request);
         Preview.PathsDropped += (_, request) => PathsDropped?.Invoke(this, request);
         Preview.DragRequested += (_, request) => DragRequested?.Invoke(this, request);
         Preview.CommandRequested += (_, command) => CommandRequested?.Invoke(this, command);
+        Preview.SortRequested += async (_, column) =>
+        {
+            if (!closing) await SortAsync(column, column == sortColumn && !descending);
+        };
         refreshTimer.Tick += async (_, _) =>
         {
             refreshTimer.Stop();
@@ -47,6 +56,8 @@ internal sealed class ExplorerTab : IDisposable
     public ExplorerView Preview { get; }
     public PreviewImageCache Cache => cache;
     public event Action<ExplorerTab>? StateChanged;
+    /// <summary>Raised once when a navigation commits a different folder.</summary>
+    public event Action<ExplorerTab, string>? LocationChanged;
     public event Action<ExplorerTab>? ActivateSelection;
     public event Action<ExplorerTab, ExplorerContextRequest>? ContextMenuRequested;
     public event Action<ExplorerTab, ExplorerDropRequest>? PathsDropped;
@@ -65,6 +76,8 @@ internal sealed class ExplorerTab : IDisposable
     public bool IsTileView => tileView;
     public int SortColumn => sortColumn;
     public bool SortDescending => descending;
+    /// <summary>True while a media column sorts read shell properties for the whole filtered list.</summary>
+    public bool IsCollectingMetadata => collectingMetadata;
 
     public IReadOnlyList<FileEntry> SelectedEntries() =>
         Preview.SelectedPreviews.Select(preview => preview.Entry).ToArray();
@@ -194,7 +207,9 @@ internal sealed class ExplorerTab : IDisposable
             }
             else if (kind == NavigationKind.History) historyIndex = newHistoryIndex;
 
-            if (changedLocation) { cache.Reset(); Preview.ResetSelection(); StartWatcher(path); }
+            if (changedLocation) { cache.Reset(); Preview.ResetSelection(); StartWatcher(path); TouchIndex(path); }
+            if (changedLocation && sortColumn is 4 or 5) { sortColumn = 0; descending = false; }
+            if (changedLocation) LocationChanged?.Invoke(this, path);
             await ApplyViewAsync();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -219,32 +234,115 @@ internal sealed class ExplorerTab : IDisposable
         var cancellation = new CancellationTokenSource();
         viewCancellation = cancellation;
         int version = ++viewVersion;
+        // A newer view supersedes any media collection the previous one started.
+        if (collectingMetadata)
+        {
+            collectingMetadata = false;
+            StateChanged?.Invoke(this);
+        }
+
         List<FileEntry> snapshot = allEntries;
+        bool mediaSort = sortColumn is 4 or 5;
         var query = new DirectoryQuery
         {
             Filter = Filter.Trim(),
             ShowHidden = showHidden,
-            SortBy = sortColumn switch
-            {
-                1 => DirectorySortColumn.Modified,
-                2 => DirectorySortColumn.Extension,
-                3 => DirectorySortColumn.Size,
-                _ => DirectorySortColumn.Name
-            },
+            SortBy = SortColumnOf(sortColumn),
             Descending = descending
         };
         try
         {
-            List<FileEntry> result = await listing.FilterAndSortAsync(snapshot, query, cancellation.Token);
+            List<FileEntry> filtered;
+            if (query.Filter.Length == 0)
+                filtered = await listing.FilterAsync(snapshot, query, cancellation.Token);
+            else if (CurrentPath is { } currentPath && indexCache?.FindForUse(currentPath) is { } indexed &&
+                indexed.IsIndexedFolder(currentPath))
+            {
+                // A completed index for this folder (or an ancestor) makes the
+                // search recursive, but only below the folder the tab shows.
+                filtered = await Task.Run(
+                    () => indexed.Search(currentPath, query.Filter, query.ShowHidden, cancellation.Token),
+                    cancellation.Token);
+            }
+            else
+                filtered = await listing.FilterAsync(snapshot, query, cancellation.Token);
+
+            // Capture folder totals once for this view; the comparer must not
+            // consult the mutable cache during List.Sort.
+            Dictionary<string, long>? folderSizes = null;
+            if (indexCache is not null)
+            {
+                folderSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                foreach (FileEntry entry in filtered)
+                {
+                    if (!entry.IsDirectory) continue;
+                    if (indexCache.GetFolderSize(entry.FullPath) is { } size)
+                        folderSizes[entry.FullPath] = size;
+                }
+            }
+            Func<string, long?>? folderSize = folderSizes is null
+                ? null
+                : path => folderSizes.TryGetValue(path, out long size) ? size : null;
+            IReadOnlyDictionary<string, MediaSortKey>? mediaKeys = null;
+            if (mediaSort && filtered.Count > 0)
+            {
+                UpdateCollectingMetadata(version, true);
+                try
+                {
+                    mediaKeys = await cache.ReadSortKeysAsync(filtered, cancellation.Token);
+                }
+                finally { UpdateCollectingMetadata(version, false); }
+            }
+            if (folderSize is not null || mediaKeys is not null)
+            {
+                query = query with
+                {
+                    SortContext = new DirectorySortContext { FolderSize = folderSize, MediaKeys = mediaKeys }
+                };
+            }
+
+            List<FileEntry> result = await listing.SortAsync(filtered, query, cancellation.Token);
             if (closing || version != viewVersion || cancellation.IsCancellationRequested) return;
             Preview.CaptureSelection();
-            visibleEntries = result.Select(entry => new EntryPreview(entry, cache)).ToList();
+            visibleEntries = result.Select(entry => new EntryPreview(entry, cache,
+                entry.IsDirectory && folderSizes is not null &&
+                folderSizes.TryGetValue(entry.FullPath, out long total) ? total : null)).ToList();
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
             Preview.ApplySortIndicator(sortColumn, descending);
             StateChanged?.Invoke(this);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
+    private static DirectorySortColumn SortColumnOf(int column) => column switch
+    {
+        1 => DirectorySortColumn.Modified,
+        2 => DirectorySortColumn.Extension,
+        3 => DirectorySortColumn.Size,
+        4 => DirectorySortColumn.Resolution,
+        5 => DirectorySortColumn.Duration,
+        _ => DirectorySortColumn.Name
+    };
+
+    private void UpdateCollectingMetadata(int version, bool value)
+    {
+        if (version != viewVersion || collectingMetadata == value) return;
+        collectingMetadata = value;
+        StateChanged?.Invoke(this);
+    }
+
+    /// <summary>Reapplies the current filter and sort after an index is published or dropped.</summary>
+    private void OnIndexSnapshotsChanged() => post(() =>
+    {
+        if (closing || IsDisposed) return;
+        _ = ApplyViewAsync();
+    });
+
+    /// <summary>Marks the covering index as recently used when the tab commits a location.</summary>
+    private void TouchIndex(string path)
+    {
+        if (indexCache is not null) _ = indexCache.FindForUse(path);
     }
 
     private void StartWatcher(string path)
@@ -294,6 +392,7 @@ internal sealed class ExplorerTab : IDisposable
         watcherVersion++;
         watcher?.Dispose();
         refreshTimer.Stop();
+        if (indexCache is not null) indexCache.SnapshotsChanged -= OnIndexSnapshotsChanged;
         cache.Dispose();
         loadCancellation?.Cancel();
         loadCancellation?.Dispose();

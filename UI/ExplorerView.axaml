@@ -20,6 +20,7 @@
           <TextBlock Grid.Column="1"
                      Text="{Binding Name}"
                      Classes="fileName"
+                     ToolTip.Tip="{Binding FullPath}"
                      VerticalAlignment="Center"
                      TextTrimming="CharacterEllipsis" />
         </Grid>
@@ -33,6 +34,7 @@
 
     <DataTemplate x:Key="TileItem">
       <Border Classes="tile" Width="132" Margin="4" Padding="8"
+              ToolTip.Tip="{Binding FullPath}"
               Classes.selected="{Binding IsSelected}">
         <StackPanel Spacing="6">
           <Panel Height="96">
@@ -79,8 +81,8 @@
         <Button Grid.Column="1" x:Name="ModifiedHeader" Classes="header" Tag="1" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="수정한 날짜" />
         <Button Grid.Column="2" x:Name="TypeHeader" Classes="header" Tag="2" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="유형" />
         <Button Grid.Column="3" x:Name="SizeHeader" Classes="header" Tag="3" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Right" Content="크기" />
-        <TextBlock Grid.Column="4" Text="해상도" Classes="headerText" Margin="10,0,0,0" />
-        <TextBlock Grid.Column="5" Text="재생 시간" Classes="headerText" Margin="10,0,0,0" />
+        <Button Grid.Column="4" x:Name="ResolutionHeader" Classes="header" Tag="4" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="해상도" />
+        <Button Grid.Column="5" x:Name="DurationHeader" Classes="header" Tag="5" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="재생 시간" />
       </Grid>
     </Border>
 
