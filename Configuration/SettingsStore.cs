@@ -1,11 +1,19 @@
+using System.Security;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace NKExplorer.Configuration;
 
 /// <summary>Reads and atomically writes the current user's UTF-8 settings file.</summary>
+/// <remarks>
+/// Without an explicit directory the store prefers the roaming profile, then the local profile,
+/// then a dot folder in the user profile. A denied location never loses the change while another
+/// candidate is writable; only when every candidate fails is the failure reported to the caller.
+/// </remarks>
 public sealed class SettingsStore
 {
+    private const string FileName = "settings.json";
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -14,47 +22,49 @@ public sealed class SettingsStore
     };
 
     private readonly object syncRoot = new();
+    private readonly string[] candidates;
+    private string? selectedDirectory;
 
     public SettingsStore(string? directoryPath = null)
+        : this(directoryPath is null ? GetDefaultDirectories() : [directoryPath])
     {
-        DirectoryPath = directoryPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "NyanKatSoft", "NKExplorer");
-        FilePath = Path.Combine(DirectoryPath, "settings.json");
     }
 
-    public string DirectoryPath { get; }
-    public string FilePath { get; }
+    private SettingsStore(IReadOnlyList<string> directories)
+    {
+        candidates = RemoveDuplicates(directories);
+        selectedDirectory = candidates.Length == 0 ? null : candidates[0];
+    }
+
+    /// <summary>Creates a store over an explicit, ordered candidate list. Used by tests.</summary>
+    internal static SettingsStore CreateForDirectories(IReadOnlyList<string> directories) => new(directories);
+
+    /// <summary>The location that was read or written most recently, or the first candidate.</summary>
+    public string DirectoryPath => selectedDirectory ?? string.Empty;
+
+    public string FilePath => DirectoryPath.Length == 0 ? string.Empty : Path.Combine(DirectoryPath, FileName);
 
     public UserSettings Load()
     {
         lock (syncRoot)
         {
-            try
+            UserSettings? newest = null;
+            string? newestDirectory = null;
+            DateTime newestWriteTime = DateTime.MinValue;
+            foreach (string directory in candidates)
             {
-                using var file = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                return Normalize(JsonSerializer.Deserialize<UserSettings>(file, JsonOptions));
+                string path = Path.Combine(directory, FileName);
+                // A newer but corrupt file must not hide an older valid one.
+                if (!TryRead(path, out UserSettings? settings, out DateTime writeTime)) continue;
+                if (newest is not null && writeTime <= newestWriteTime) continue;
+                newest = settings;
+                newestDirectory = directory;
+                newestWriteTime = writeTime;
             }
-            catch (FileNotFoundException)
-            {
-                return new UserSettings();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return new UserSettings();
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return new UserSettings();
-            }
-            catch (IOException)
-            {
-                return new UserSettings();
-            }
-            catch (JsonException)
-            {
-                return new UserSettings();
-            }
+
+            if (newest is null) return new UserSettings();
+            selectedDirectory = newestDirectory;
+            return Normalize(newest);
         }
     }
 
@@ -65,33 +75,126 @@ public sealed class SettingsStore
 
         lock (syncRoot)
         {
-            Directory.CreateDirectory(DirectoryPath);
-            var temporaryPath = Path.Combine(DirectoryPath, $".settings-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                using (var file = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    JsonSerializer.Serialize(file, settings, JsonOptions);
-                }
+            List<string> attempts = AttemptOrder();
+            if (attempts.Count == 0)
+                throw new IOException("설정을 저장할 위치를 찾을 수 없습니다. 사용자 프로필 폴더를 확인하세요.");
 
-                // A same-directory rename avoids leaving a partially written settings file.
-                File.Move(temporaryPath, FilePath, overwrite: true);
-            }
-            finally
+            List<(string Directory, Exception Error)> failures = [];
+            foreach (string directory in attempts)
             {
                 try
                 {
-                    File.Delete(temporaryPath);
+                    SaveAtomic(directory, settings);
+                    selectedDirectory = directory;
+                    return;
                 }
-                catch (IOException)
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
                 {
-                    // The original save exception, if any, is more useful than cleanup errors.
-                }
-                catch (UnauthorizedAccessException)
-                {
+                    failures.Add((directory, error));
                 }
             }
+
+            throw new IOException(
+                "설정을 저장할 수 없습니다: " + string.Join(" | ", failures.Select(failure => failure.Directory)),
+                new AggregateException(failures.Select(failure => failure.Error)));
         }
+    }
+
+    private List<string> AttemptOrder()
+    {
+        var order = new List<string>(candidates.Length + 1);
+        if (selectedDirectory is { } selected) order.Add(selected);
+        foreach (string directory in candidates)
+        {
+            if (!order.Contains(directory, StringComparer.OrdinalIgnoreCase)) order.Add(directory);
+        }
+        return order;
+    }
+
+    private static void SaveAtomic(string directory, UserSettings settings)
+    {
+        Directory.CreateDirectory(directory);
+        string temporaryPath = Path.Combine(directory, $".settings-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var file = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(file, settings, JsonOptions);
+            }
+
+            // A same-directory rename avoids leaving a partially written settings file.
+            File.Move(temporaryPath, Path.Combine(directory, FileName), overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temporaryPath);
+            }
+            catch (IOException)
+            {
+                // The original save exception, if any, is more useful than cleanup errors.
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private static bool TryRead(string path, out UserSettings? settings, out DateTime writeTime)
+    {
+        settings = null;
+        writeTime = DateTime.MinValue;
+        try
+        {
+            DateTime stamp = File.GetLastWriteTimeUtc(path);
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            UserSettings? parsed = JsonSerializer.Deserialize<UserSettings>(file, JsonOptions);
+            if (parsed is null) return false;
+            settings = parsed;
+            writeTime = stamp;
+            return true;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException
+            or IOException or SecurityException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string[] RemoveDuplicates(IReadOnlyList<string> directories)
+    {
+        var unique = new List<string>(directories.Count);
+        foreach (string directory in directories)
+        {
+            if (string.IsNullOrWhiteSpace(directory)) continue;
+            if (!Path.IsPathRooted(directory)) continue;
+            if (unique.Contains(directory, StringComparer.OrdinalIgnoreCase)) continue;
+            unique.Add(directory);
+        }
+        return [.. unique];
+    }
+
+    private static IReadOnlyList<string> GetDefaultDirectories()
+    {
+        var roots = new (Environment.SpecialFolder Folder, bool AppendProductName)[]
+        {
+            (Environment.SpecialFolder.ApplicationData, true),
+            (Environment.SpecialFolder.LocalApplicationData, true),
+            (Environment.SpecialFolder.UserProfile, false)
+        };
+
+        var directories = new List<string>(roots.Length);
+        foreach ((Environment.SpecialFolder folder, bool appendProductName) in roots)
+        {
+            string root = Environment.GetFolderPath(folder);
+            if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root)) continue;
+            string directory = appendProductName
+                ? Path.Combine(root, "NyanKatSoft", "NKExplorer")
+                : Path.Combine(root, ".NKExplorer");
+            directories.Add(directory);
+        }
+        return directories;
     }
 
     private static UserSettings Normalize(UserSettings? settings)

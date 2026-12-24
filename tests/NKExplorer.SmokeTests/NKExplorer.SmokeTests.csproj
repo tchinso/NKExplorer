@@ -8,6 +8,6 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\NKExplorer\NKExplorer.csproj" />
+    <ProjectReference Include="..\..\NKExplorer.csproj" />
   </ItemGroup>
 </Project>

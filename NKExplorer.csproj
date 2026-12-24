@@ -12,5 +12,29 @@
     <Product>NKExplorer</Product>
     <Company>NyanKatSoft</Company>
     <Description>빠르고 유니코드를 지원하는 Windows 파일 관리자</Description>
+    <Version>1.1.0</Version>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;benchmarks/**;.tools/**;artifacts/**;dist/**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="NKExplorer.SmokeTests" />
+    <!-- The Avalonia UI must not silently inherit WinForms or GDI+ type names. -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <!-- The shipped build is one executable; symbol files of bundled native
+       libraries are not part of the product. -->
+  <Target Name="RemoveSymbolFilesFromPublish" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
 </Project>

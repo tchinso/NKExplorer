@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
@@ -39,7 +40,21 @@ public sealed class ThumbnailProvider
         cancellationToken.ThrowIfCancellationRequested();
         if (!IsSupported(path) || size is <= 0 or > MaximumSize) return null;
 
-        return await RunBoundedAsync(() => Extract(path, size, cancellationToken), cancellationToken)
+        return await RunBoundedAsync(() => Extract(path, size, NativeMethods.ThumbnailOnly, cancellationToken), cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Returns the shell's own icon for a file, folder, executable, shortcut or
+    /// associated document, or null when Windows cannot supply one. The caller
+    /// owns the bitmap. Cancellation throws OperationCanceledException.
+    /// </summary>
+    public async Task<Bitmap?> GetIconAsync(string path, int size, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(path) || size is <= 0 or > MaximumSize) return null;
+
+        return await RunBoundedAsync(() => Extract(path, size, NativeMethods.IconOnly, cancellationToken), cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -82,7 +97,7 @@ public sealed class ThumbnailProvider
         }
     }
 
-    private static Bitmap? Extract(string path, int size, CancellationToken cancellationToken)
+    private static Bitmap? Extract(string path, int size, uint flags, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int initialized = NativeMethods.CoInitializeEx(IntPtr.Zero, 0); // COINIT_MULTITHREADED
@@ -97,7 +112,7 @@ public sealed class ThumbnailProvider
             if (result < 0 || imageFactoryPointer == IntPtr.Zero) return null;
 
             imageFactory = (NativeMethods.IShellItemImageFactory)Marshal.GetObjectForIUnknown(imageFactoryPointer);
-            result = imageFactory.GetImage(new NativeMethods.Size(size, size), NativeMethods.ThumbnailOnly, out bitmapHandle);
+            result = imageFactory.GetImage(new NativeMethods.Size(size, size), flags, out bitmapHandle);
             if (result < 0 || bitmapHandle == IntPtr.Zero) return null;
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -197,6 +212,7 @@ public sealed class ThumbnailProvider
     private static class NativeMethods
     {
         internal const uint ThumbnailOnly = 0x8;
+        internal const uint IconOnly = 0x4;
         internal const int ChangedApartmentMode = unchecked((int)0x80010106);
 
         [DllImport("ole32.dll", ExactSpelling = true)]

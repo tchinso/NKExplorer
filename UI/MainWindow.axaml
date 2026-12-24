@@ -1,0 +1,130 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NKExplorer.UI.MainWindow"
+        Title="NKExplorer"
+        Width="1180" Height="760"
+        MinWidth="700" MinHeight="420"
+        WindowStartupLocation="CenterScreen">
+  <Grid RowDefinitions="Auto,Auto,*,Auto">
+
+    <!-- 1. Menu + tab strip -->
+    <Border Grid.Row="0" Background="{DynamicResource PanelBackgroundBrush}">
+      <Grid RowDefinitions="Auto,Auto">
+        <Grid ColumnDefinitions="Auto,*" Margin="8,4,8,0">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <PathIcon Data="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.4h7a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"
+                      Width="19" Height="19" Foreground="{DynamicResource AccentBrush}" Margin="4,0,2,0" />
+          </StackPanel>
+          <Menu Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center" Background="Transparent">
+            <MenuItem Header="파일(_F)">
+              <MenuItem Header="새 탭" InputGesture="Ctrl+T" Click="OnNewTab" />
+              <MenuItem Header="새 폴더" InputGesture="Ctrl+Shift+N" Click="OnNewFolder" />
+              <Separator />
+              <MenuItem Header="탭 닫기" InputGesture="Ctrl+W" Click="OnCloseTab" />
+              <MenuItem Header="종료" Click="OnExit" />
+            </MenuItem>
+            <MenuItem Header="편집(_E)">
+              <MenuItem Header="잘라내기" InputGesture="Ctrl+X" Click="OnCut" />
+              <MenuItem Header="복사" InputGesture="Ctrl+C" Click="OnCopy" />
+              <MenuItem Header="붙여넣기" InputGesture="Ctrl+V" Click="OnPaste" />
+              <MenuItem Header="경로 복사" InputGesture="Ctrl+Shift+C" Click="OnCopyPath" />
+              <Separator />
+              <MenuItem Header="이름 바꾸기" InputGesture="F2" Click="OnRename" />
+              <MenuItem Header="삭제" InputGesture="Delete" Click="OnDelete" />
+              <MenuItem Header="모두 선택" InputGesture="Ctrl+A" Click="OnSelectAll" />
+            </MenuItem>
+            <MenuItem Header="보기(_V)">
+              <MenuItem x:Name="ListViewMenu" Header="목록" Click="OnListMode" />
+              <MenuItem x:Name="TileViewMenu" Header="타일" Click="OnTileMode" />
+              <Separator />
+              <MenuItem Header="새로 고침" InputGesture="F5" Click="OnRefresh" />
+              <MenuItem x:Name="HiddenFilesMenu" Header="숨김 항목 표시" ToggleType="CheckBox" Click="OnToggleHidden" />
+            </MenuItem>
+            <MenuItem Header="이동(_G)">
+              <MenuItem Header="뒤로" InputGesture="Alt+Left" Click="OnBack" />
+              <MenuItem Header="앞으로" InputGesture="Alt+Right" Click="OnForward" />
+              <MenuItem Header="상위 폴더" InputGesture="Alt+Up" Click="OnUp" />
+              <MenuItem Header="주소 표시줄" InputGesture="Ctrl+L" Click="OnFocusAddress" />
+              <MenuItem Header="즐겨찾기 추가/제거" Click="OnToggleFavorite" />
+            </MenuItem>
+            <MenuItem Header="도움말(_H)">
+              <MenuItem Header="NKExplorer 정보" Click="OnAbout" />
+            </MenuItem>
+          </Menu>
+        </Grid>
+
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="8,0,8,0">
+          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="42">
+            <StackPanel x:Name="TabStrip" Orientation="Horizontal" />
+          </ScrollViewer>
+          <Button Grid.Column="1" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"
+                  Width="28" Height="28" Margin="6,4,0,0">
+            <Path Data="M12 5v14M5 12h14" StrokeThickness="1.8" StrokeLineCap="Round" />
+          </Button>
+        </Grid>
+      </Grid>
+    </Border>
+
+    <!-- 2. Navigation bar -->
+    <Border Grid.Row="1" Background="{DynamicResource AppBackgroundBrush}" Padding="10,8,10,6">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="1">
+          <Button x:Name="BackButton" Classes="icon" Click="OnBack" ToolTip.Tip="뒤로 (Alt+←)" AutomationProperties.Name="뒤로">
+            <Path Data="M15 4.5 7.5 12 15 19.5" />
+          </Button>
+          <Button x:Name="ForwardButton" Classes="icon" Click="OnForward" ToolTip.Tip="앞으로 (Alt+→)" AutomationProperties.Name="앞으로">
+            <Path Data="M9 4.5 16.5 12 9 19.5" />
+          </Button>
+          <Button x:Name="UpButton" Classes="icon" Click="OnUp" ToolTip.Tip="상위 폴더 (Alt+↑)" AutomationProperties.Name="상위 폴더">
+            <Path Data="M12 19.5V4.5M5.5 11 12 4.5 18.5 11" />
+          </Button>
+          <Button x:Name="RefreshButton" Classes="icon" Click="OnRefresh" ToolTip.Tip="새로 고침 (F5)" AutomationProperties.Name="새로 고침">
+            <Path Data="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M20 4.5v5h-5" />
+          </Button>
+        </StackPanel>
+
+        <TextBox x:Name="AddressBox" Grid.Column="1" Classes="address" PlaceholderText="폴더 경로"
+                 KeyDown="OnAddressKeyDown" AutomationProperties.Name="주소" />
+
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="1">
+          <Button x:Name="FavoriteButton" Classes="icon star" Click="OnToggleFavorite" ToolTip.Tip="즐겨찾기 전환" AutomationProperties.Name="즐겨찾기 전환">
+            <Path Data="M12 3.2l2.7 5.7 6.2.8-4.6 4.3 1.2 6.1L12 17.2l-5.5 2.9 1.2-6.1L3.1 9.7l6.2-.8Z" />
+          </Button>
+          <Button x:Name="ViewToggleButton" Classes="icon" Click="OnToggleView" ToolTip.Tip="보기 전환 (목록/타일)" AutomationProperties.Name="보기 전환">
+            <Path Data="M4 6.5h16M4 12h16M4 17.5h16" />
+          </Button>
+          <Border Classes="searchBox" Margin="8,0,0,0">
+            <Grid ColumnDefinitions="Auto,*">
+              <Path Grid.Column="0" Data="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM15.4 15.4 20.5 20.5" Margin="8,0,2,0" />
+              <TextBox x:Name="FilterBox" Grid.Column="1" PlaceholderText="이 폴더에서 찾기" TextChanged="OnFilterTextChanged"
+                       KeyDown="OnFilterKeyDown" AutomationProperties.Name="검색" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- 3. Sidebar + content -->
+    <Grid Grid.Row="2" ColumnDefinitions="200,5,*">
+      <Border Grid.Column="0" Classes="panel" BorderThickness="0,1,0,0">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="Sidebar" Margin="6,0,6,12" />
+        </ScrollViewer>
+      </Border>
+      <GridSplitter Grid.Column="1" Classes="splitter" />
+      <Border Grid.Column="2" Classes="panel" BorderThickness="1,1,0,0" CornerRadius="0">
+        <Grid>
+          <ContentControl x:Name="ContentHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- 4. Status bar -->
+    <Border Grid.Row="3" Classes="status" Height="28">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock x:Name="StatusText" Grid.Column="0" Classes="status" />
+        <TextBlock x:Name="SortStatusText" Grid.Column="1" Classes="status" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

@@ -1,0 +1,95 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="NKExplorer.UI.ExplorerView"
+             Background="Transparent">
+  <UserControl.Resources>
+    <DataTemplate x:Key="DetailsRow">
+      <Grid ColumnDefinitions="*,150,110,100,110,90" Height="30" Background="Transparent">
+        <Grid Grid.Column="0" ColumnDefinitions="Auto,*">
+          <Panel Width="20" Height="20" Margin="6,0,10,0" VerticalAlignment="Center">
+            <Path Data="{Binding IconGeometry}"
+                  Fill="{Binding IconBrush}"
+                  Stretch="Uniform"
+                  Width="16"
+                  Height="16"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  IsVisible="{Binding !HasIcon}" />
+            <Image Source="{Binding Icon}" Stretch="Uniform" Width="20" Height="20" IsVisible="{Binding HasIcon}" />
+          </Panel>
+          <TextBlock Grid.Column="1"
+                     Text="{Binding Name}"
+                     Classes="fileName"
+                     VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis" />
+        </Grid>
+        <TextBlock Grid.Column="1" Text="{Binding ModifiedText}" Classes="cell" />
+        <TextBlock Grid.Column="2" Text="{Binding TypeText}" Classes="cell" />
+        <TextBlock Grid.Column="3" Text="{Binding SizeText}" Classes="cellRight" />
+        <TextBlock Grid.Column="4" Text="{Binding Resolution}" Classes="cell" />
+        <TextBlock Grid.Column="5" Text="{Binding Duration}" Classes="cell" />
+      </Grid>
+    </DataTemplate>
+
+    <DataTemplate x:Key="TileItem">
+      <Border Classes="tile" Width="132" Margin="4" Padding="8"
+              Classes.selected="{Binding IsSelected}">
+        <StackPanel Spacing="6">
+          <Panel Height="96">
+            <Path Data="{Binding IconGeometry}"
+                  Fill="{Binding IconBrush}"
+                  Stretch="Uniform"
+                  Width="52"
+                  Height="52"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  IsVisible="{Binding !HasIcon}" />
+            <Image Source="{Binding Icon}" Stretch="Uniform" MaxWidth="96" MaxHeight="96" IsVisible="{Binding HasIcon}" />
+          </Panel>
+          <TextBlock Text="{Binding Name}"
+                     Classes="tileName"
+                     TextWrapping="Wrap"
+                     MaxLines="2"
+                     TextTrimming="CharacterEllipsis"
+                     TextAlignment="Center" />
+          <TextBlock Text="{Binding DetailText}"
+                     Classes="tileDetail"
+                     IsVisible="{Binding HasDetail}"
+                     TextAlignment="Center" />
+        </StackPanel>
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="TileRow">
+      <ItemsControl ItemsSource="{Binding}" Margin="0"
+                    ItemTemplate="{StaticResource TileItem}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Orientation="Horizontal" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+      </ItemsControl>
+    </DataTemplate>
+  </UserControl.Resources>
+
+  <Grid RowDefinitions="Auto,*">
+    <Border x:Name="HeaderHost" Grid.Row="0" Classes="columnHeader">
+      <Grid ColumnDefinitions="*,150,110,100,110,90" Height="30">
+        <Button Grid.Column="0" x:Name="NameHeader" Classes="header" Tag="0" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="이름" />
+        <Button Grid.Column="1" x:Name="ModifiedHeader" Classes="header" Tag="1" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="수정한 날짜" />
+        <Button Grid.Column="2" x:Name="TypeHeader" Classes="header" Tag="2" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="유형" />
+        <Button Grid.Column="3" x:Name="SizeHeader" Classes="header" Tag="3" Click="OnHeaderClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Right" Content="크기" />
+        <TextBlock Grid.Column="4" Text="해상도" Classes="headerText" Margin="10,0,0,0" />
+        <TextBlock Grid.Column="5" Text="재생 시간" Classes="headerText" Margin="10,0,0,0" />
+      </Grid>
+    </Border>
+
+    <ListBox x:Name="List"
+             Grid.Row="1"
+             SelectionMode="Multiple"
+             Background="Transparent"
+             BorderThickness="0"
+             Padding="0,2,0,8"
+             ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
+  </Grid>
+</UserControl>

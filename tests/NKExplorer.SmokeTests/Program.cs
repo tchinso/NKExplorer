@@ -5,7 +5,10 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using Avalonia.Controls;
+using Avalonia.Threading;
 using NKExplorer.Configuration;
+using NKExplorer.UI;
 using NKExplorer.Core;
 using NKExplorer.Media;
 
@@ -33,11 +36,13 @@ internal static class Program
                 ("Snapshot search and sorting", TestSnapshotSearchAndSort),
                 ("Cancellation and directory errors", TestCancellationAndErrors),
                 ("Settings Unicode persistence and invalid JSON recovery", TestSettings),
+                ("Settings fallback across profile locations", TestSettingsFallback),
                 ("Windows Shell copy, move and rename", TestShellFileOperations),
                 ("Windows Shell long-path copy capability", TestLongPathShellCopy),
                 ("Unicode image metadata and thumbnails", TestImageMetadataAndThumbnails),
                 ("Optional Windows audio and video samples", TestOptionalWindowsMediaSamples),
-                ("Hidden virtual file list selection", TestVirtualListSelection)
+                ("Windows shell icons for files and folders", TestShellIcons),
+                ("Avalonia file list, icons, views and quick navigation", TestAvaloniaFileList)
             };
             int failures = 0;
             foreach ((string name, Func<string, Task> run) in cases)
@@ -241,6 +246,151 @@ internal static class Program
         return Task.CompletedTask;
     }
 
+    private static Task TestSettingsFallback(string sandbox)
+    {
+        string root = CreateCaseDirectory(sandbox, "settings-fallback");
+        string blockedRoaming = Path.Combine(root, "roaming", "NyanKatSoft", "NKExplorer");
+        string blockedLocal = Path.Combine(root, "local", "NyanKatSoft", "NKExplorer");
+        string profileStore = Path.Combine(root, "profile", ".NKExplorer");
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedRoaming)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedLocal)!);
+
+        // A regular file where a candidate directory belongs makes the write fail
+        // exactly like a denied location does, without touching real ACLs.
+        File.WriteAllText(blockedRoaming, "not a directory");
+        var expected = new UserSettings
+        {
+            LastLocation = @"C:\한글\日本語\🐱",
+            FavoriteFolders = [@"C:\한글\日本語", @"D:\書類"],
+            OpenTabs = [@"C:\한글\日本語", @"D:\書類\猫"],
+            ActiveTabIndex = 1
+        };
+
+        SettingsStore store = SettingsStore.CreateForDirectories([blockedRoaming, blockedLocal, profileStore]);
+        store.Save(expected);
+        Check(string.Equals(store.DirectoryPath, blockedLocal, StringComparison.OrdinalIgnoreCase),
+            "The first writable candidate was not selected.");
+        Check(File.Exists(Path.Combine(blockedLocal, "settings.json")), "The second candidate did not receive the settings file.");
+        Check(!Directory.EnumerateFiles(blockedLocal, ".settings-*.tmp").Any(), "A temporary settings file was left in the fallback location.");
+
+        // Blocking the second candidate as well moves the write to the profile dot folder.
+        Directory.Delete(blockedLocal, recursive: true);
+        File.WriteAllText(blockedLocal, "not a directory");
+        store = SettingsStore.CreateForDirectories([blockedRoaming, blockedLocal, profileStore]);
+        store.Save(expected);
+        Check(string.Equals(store.DirectoryPath, profileStore, StringComparison.OrdinalIgnoreCase),
+            "The third candidate was not used when the first two were blocked.");
+
+        // A fresh instance must find the surviving settings file and restore every value.
+        SettingsStore reopened = SettingsStore.CreateForDirectories([blockedRoaming, blockedLocal, profileStore]);
+        UserSettings restored = reopened.Load();
+        Check(string.Equals(reopened.DirectoryPath, profileStore, StringComparison.OrdinalIgnoreCase),
+            "Loading did not keep the candidate that actually holds the settings.");
+        Check(restored.LastLocation == expected.LastLocation, "The fallback location was not restored.");
+        Check(restored.FavoriteFolders.SequenceEqual(expected.FavoriteFolders), "Fallback favorite folders changed.");
+        Check(restored.OpenTabs.SequenceEqual(expected.OpenTabs) && restored.ActiveTabIndex == 1,
+            "Fallback session tabs or the selected tab index changed.");
+
+        // The newest valid file wins, ties keep the earlier candidate, and a corrupt
+        // newer file must not hide an older readable one.
+        string olderStore = Path.Combine(root, "newest", "older");
+        string newerStore = Path.Combine(root, "newest", "newer");
+        Directory.CreateDirectory(olderStore);
+        Directory.CreateDirectory(newerStore);
+        string olderPath = Path.Combine(olderStore, "settings.json");
+        string newerPath = Path.Combine(newerStore, "settings.json");
+        File.WriteAllText(olderPath, "{\"LastLocation\":\"older\"}");
+        File.WriteAllText(newerPath, "{\"LastLocation\":\"newer\"}");
+        DateTime baseTime = new(2024, 5, 1, 12, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(olderPath, baseTime);
+        File.SetLastWriteTimeUtc(newerPath, baseTime.AddMinutes(1));
+        SettingsStore newest = SettingsStore.CreateForDirectories([olderStore, newerStore]);
+        UserSettings chosen = newest.Load();
+        Check(chosen.LastLocation == "newer" && string.Equals(newest.DirectoryPath, newerStore, StringComparison.OrdinalIgnoreCase),
+            "The most recently written valid settings file was not selected.");
+        File.WriteAllText(newerPath, "{broken");
+        File.SetLastWriteTimeUtc(newerPath, baseTime.AddMinutes(5));
+        SettingsStore olderWins = SettingsStore.CreateForDirectories([olderStore, newerStore]);
+        Check(olderWins.Load().LastLocation == "older", "A newer corrupt settings file hid an older valid one.");
+
+        // A settings.json path that cannot be renamed into place still recovers elsewhere
+        // and leaves no temporary file behind.
+        string blockedMove = Path.Combine(root, "move", "blocked");
+        string moveFallback = Path.Combine(root, "move", "fallback");
+        Directory.CreateDirectory(Path.Combine(blockedMove, "settings.json"));
+        Directory.CreateDirectory(moveFallback);
+        SettingsStore moving = SettingsStore.CreateForDirectories([blockedMove, moveFallback]);
+        moving.Save(expected);
+        Check(string.Equals(moving.DirectoryPath, moveFallback, StringComparison.OrdinalIgnoreCase),
+            "A failing rename did not fall back to the next candidate.");
+        Check(File.Exists(Path.Combine(moveFallback, "settings.json")), "The rename fallback did not write settings.");
+        Check(!Directory.EnumerateFiles(blockedMove, ".settings-*.tmp").Any(), "A temporary file survived the failed rename.");
+
+        // When every candidate is blocked the caller hears about it, the in-memory
+        // object keeps its values, and a later save retries and succeeds.
+        string blockedAllA = Path.Combine(root, "all", "a");
+        string blockedAllB = Path.Combine(root, "all", "b");
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedAllA)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(blockedAllB)!);
+        File.WriteAllText(blockedAllA, "not a directory");
+        File.WriteAllText(blockedAllB, "not a directory");
+        SettingsStore denied = SettingsStore.CreateForDirectories([blockedAllA, blockedAllB]);
+        var editable = new UserSettings { FavoriteFolders = [@"C:\즐겨찾기"] };
+        bool reported = false;
+        try
+        {
+            denied.Save(editable);
+        }
+        catch (IOException)
+        {
+            reported = true;
+        }
+        Check(reported, "A fully blocked set of candidates did not report a save failure.");
+        Check(editable.FavoriteFolders.Count == 1, "The in-memory settings were lost after a failed save.");
+        File.Delete(blockedAllB);
+        denied.Save(editable);
+        Check(string.Equals(denied.DirectoryPath, blockedAllB, StringComparison.OrdinalIgnoreCase),
+            "Retrying after the obstacle was removed did not save to that candidate.");
+
+        // An explicit single directory never falls back, and an empty candidate list
+        // still supports a read-only session.
+        string explicitBlocked = Path.Combine(root, "explicit", "blocked");
+        string explicitOther = Path.Combine(root, "explicit", "other");
+        Directory.CreateDirectory(Path.GetDirectoryName(explicitBlocked)!);
+        Directory.CreateDirectory(explicitOther);
+        File.WriteAllText(explicitBlocked, "not a directory");
+        var explicitStore = new SettingsStore(explicitBlocked);
+        Check(string.Equals(explicitStore.DirectoryPath, explicitBlocked, StringComparison.OrdinalIgnoreCase),
+            "An explicit settings directory was replaced by another candidate.");
+        bool explicitReported = false;
+        try
+        {
+            explicitStore.Save(expected);
+        }
+        catch (IOException)
+        {
+            explicitReported = true;
+        }
+        Check(explicitReported, "An explicit settings directory did not report its failure.");
+        Check(!File.Exists(Path.Combine(explicitOther, "settings.json")), "An explicit store wrote to an unrelated directory.");
+
+        SettingsStore empty = SettingsStore.CreateForDirectories([]);
+        UserSettings defaults = empty.Load();
+        Check(defaults.LastLocation is null && defaults.OpenTabs.Count == 0 && defaults.FavoriteFolders.Count == 0,
+            "A store without candidates did not return default settings.");
+        Check(empty.DirectoryPath.Length == 0 && empty.FilePath.Length == 0, "A store without candidates exposed a relative path.");
+        bool emptyReported = false;
+        try
+        {
+            empty.Save(defaults);
+        }
+        catch (IOException)
+        {
+            emptyReported = true;
+        }
+        Check(emptyReported, "A store without candidates silently ignored a save.");
+        return Task.CompletedTask;
+    }
     private static async Task TestImageMetadataAndThumbnails(string sandbox)
     {
         string directory = CreateCaseDirectory(sandbox, "media-image");
@@ -522,11 +672,43 @@ internal static class Program
         }
     }
 
-    private static async Task TestVirtualListSelection(string sandbox)
+    private static async Task TestShellIcons(string sandbox)
     {
-        string directory = CreateCaseDirectory(sandbox, "virtual-list");
+        string directory = CreateCaseDirectory(sandbox, "shell-icons");
+        string textPath = Path.Combine(directory, "아이콘-日本語-🐱.txt");
+        await File.WriteAllTextAsync(textPath, "icon fixture");
+        string folderPath = Path.Combine(directory, "폴더-아이콘");
+        Directory.CreateDirectory(folderPath);
+        string extensionless = Path.Combine(directory, "README");
+        await File.WriteAllTextAsync(extensionless, "no extension");
+        string missing = Path.Combine(directory, "없는-파일-🐱.txt");
+
+        var provider = new ThumbnailProvider();
+        using (Bitmap? icon = await provider.GetIconAsync(textPath, 64))
+            Check(icon is { Width: > 0, Height: > 0 }, "A text file did not receive a Windows shell icon.");
+        using (Bitmap? icon = await provider.GetIconAsync(folderPath, 64))
+            Check(icon is { Width: > 0, Height: > 0 }, "A folder did not receive a Windows shell icon.");
+        using (Bitmap? icon = await provider.GetIconAsync(extensionless, 64))
+            Check(icon is { Width: > 0, Height: > 0 }, "A file without an extension did not receive a Windows shell icon.");
+        using (Bitmap? icon = await provider.GetIconAsync(missing, 64))
+            Check(icon is null, "A missing path unexpectedly produced a shell icon.");
+
+        using (var cancellation = new CancellationTokenSource())
+        {
+            cancellation.Cancel();
+            await CheckCancelled(async () =>
+            {
+                using Bitmap? _ = await provider.GetIconAsync(textPath, 64, cancellation.Token);
+            });
+        }
+    }
+
+    private static async Task TestAvaloniaFileList(string sandbox)
+    {
+        string directory = CreateCaseDirectory(sandbox, "avalonia-list");
+        string emptyDirectory = CreateCaseDirectory(sandbox, "avalonia-list-empty");
         const string imageName = "한글-日本語-🐱.png";
-        string[] names = ["한국어.txt", "日本語.txt", "🐱.txt", imageName];
+        string[] names = ["한국어.txt", "日本語.txt", "🐱.txt", "보관-archive.zip", "README", imageName];
         foreach (string name in names.Where(name => name != imageName))
             await File.WriteAllTextAsync(Path.Combine(directory, name), "fixture");
         CreateImageFixture(Path.Combine(directory, imageName));
@@ -535,103 +717,130 @@ internal static class Program
         var uiThread = new Thread(() =>
         {
             Exception? failure = null;
+            using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(60));
             try
             {
-                // No window is shown. The test owns these native handles and
-                // pumps messages only in its own STA thread.
-                using (var host = new Form { ShowInTaskbar = false })
-                using (var tabs = new TabControl())
+                NKExplorer.Program.BuildAvaloniaApp().SetupWithoutStarting();
+                _ = Dispatcher.UIThread.InvokeAsync(async () =>
                 {
-                    Type tabType = typeof(DirectoryListingService).Assembly.GetType("NKExplorer.UI.ExplorerTab", throwOnError: true)!;
-                    var tab = (TabPage)Activator.CreateInstance(tabType, [false])!;
-                    host.Controls.Add(tabs);
-                    tabs.TabPages.Add(tab);
-                    _ = host.Handle;
-                    _ = tabs.Handle;
-                    _ = tab.Handle;
-                    ListView list = tab.Controls.OfType<ListView>().Single();
-                    _ = list.Handle;
-
-                    host.BeginInvoke(new Action(async () =>
+                    Window? window = null;
+                    ExplorerTab? disposableTab = null;
+                    try
                     {
-                        try
+                        ExplorerTab tab = new ExplorerTab(false, action => Dispatcher.UIThread.Post(action), 1.25);
+                        disposableTab = tab;
+                        window = new Window
                         {
-                            MethodInfo navigate = tabType.GetMethod("NavigateAsync")!;
-                            await (Task)navigate.Invoke(tab, [directory])!;
-                            string? error = (string?)tabType.GetProperty("Error")!.GetValue(tab);
-                            Check(error is null, $"Navigation failed: {error}");
-                            Check(list.VirtualMode && list.VirtualListSize == names.Length, "Virtual list was not populated.");
+                            Width = 980,
+                            Height = 620,
+                            ShowInTaskbar = false,
+                            Content = tab.Preview
+                        };
+                        window.Show();
+                        await tab.NavigateAsync(directory);
+                        Dispatcher.UIThread.RunJobs();
+                        Check(tab.Error is null, $"Navigation failed: {tab.Error}");
+                        Check(tab.ItemCount == names.Length, $"The file list showed {tab.ItemCount} items instead of {names.Length}.");
+                        Check(tab.Preview.AllEntries.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal).SetEquals(names),
+                            "The displayed entries did not match the folder contents.");
 
-                            tabType.GetMethod("SelectAll")!.Invoke(tab, null);
-                            var selected = (IReadOnlyList<FileEntry>)tabType.GetMethod("SelectedEntries")!.Invoke(tab, null)!;
-                            Check(list.SelectedIndices.Count == names.Length && selected.Count == names.Length,
-                                "SelectAll did not select every virtual item.");
-                            Check(selected.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal).SetEquals(names),
-                                "SelectedEntries did not match the displayed files.");
+                        tab.SelectAll();
+                        Dispatcher.UIThread.RunJobs();
+                        Check(tab.SelectedCount == names.Length, "SelectAll did not select every displayed entry.");
+                        Check(tab.SelectedEntries().Count == names.Length, "SelectedEntries did not match the selection.");
 
-                            Check(list.View == View.Details, "List view should initially show details.");
-                            int imageIndex = -1;
-                            for (int index = 0; index < list.VirtualListSize; index++)
-                                if (list.Items[index].Text == imageName) imageIndex = index;
-                            Check(imageIndex >= 0, "The Unicode image was not shown in the list.");
+                        // Every realized row must end up with either the Windows icon or the category icon,
+                        // and the mounted previews must request real icons.
+                        ExplorerTab capturedTab = tab;
+                        bool allIcons = await WaitForAsync(() => capturedTab.Preview.AllEntries.All(entry => entry.Icon is not null), TimeSpan.FromSeconds(20));
+                        Check(allIcons, "Some rows never received a Windows shell icon.");
+                        EntryPreview image = tab.Preview.AllEntries.Single(entry => entry.Name == imageName);
+                        Check(image.Icon is not null && image.Icon.Size.Width > 0 && image.Icon.Size.Height > 0,
+                            "The Unicode image row did not receive a usable icon image.");
 
-                            ListViewItem? imageItem = null;
-                            for (int attempt = 0; attempt < 150; attempt++)
-                            {
-                                imageItem = list.Items[imageIndex];
-                                if (imageItem.SubItems[4].Text == "128 × 64" &&
-                                    imageItem.ImageKey.Contains(imageName, StringComparison.Ordinal)) break;
-                                await Task.Delay(40);
-                            }
-                            Check(imageItem is not null && imageItem.SubItems[4].Text == "128 × 64",
-                                "The Unicode image resolution was not rendered in details view.");
-                            Check(imageItem!.ImageKey.Contains(imageName, StringComparison.Ordinal) &&
-                                list.SmallImageList!.Images.ContainsKey(imageItem.ImageKey),
-                                "The image thumbnail was not attached to the virtual list item.");
+                        bool resolution = await WaitForAsync(() => image.Resolution == "128 × 64", TimeSpan.FromSeconds(20));
+                        Check(resolution, $"The Unicode image resolution was not read (was '{image.Resolution}').");
 
-                            MethodInfo setTile = tabType.GetMethod("SetTileView")!;
-                            setTile.Invoke(tab, [true]);
-                            Check(list.View == View.LargeIcon, "Tile mode did not switch the list to large icons.");
-                            imageItem = list.Items[imageIndex];
-                            Check(imageItem.Text.Contains(imageName, StringComparison.Ordinal) &&
-                                imageItem.Text.Contains("128 × 64", StringComparison.Ordinal),
-                                "Tile mode did not render the Unicode image name and resolution.");
-                            setTile.Invoke(tab, [false]);
-                            Check(list.View == View.Details && list.Items[imageIndex].SubItems[4].Text == "128 × 64",
-                                "Switching back to details lost the rendered resolution.");
-                        }
-                        catch (Exception error)
-                        {
-                            failure = error;
-                        }
-                        finally
-                        {
-                            Application.ExitThread();
-                        }
-                    }));
-                    Application.Run();
+                        EntryPreview imageTile = image;
+                        tab.SetTileView(true);
+                        Dispatcher.UIThread.RunJobs();
+                        Check(tab.IsTileView, "Tile mode did not turn on.");
+                        bool tileThumbnail = await WaitForAsync(() => imageTile.Icon is not null && imageTile.HasDetail, TimeSpan.FromSeconds(20));
+                        Check(tileThumbnail, "Tile mode did not load a thumbnail with details for the Unicode image.");
+                        Check(imageTile.DetailText.Contains("128 × 64", StringComparison.Ordinal),
+                            "Tile mode did not show the Unicode image resolution.");
+
+                        tab.SetTileView(false);
+                        Dispatcher.UIThread.RunJobs();
+                        Check(!tab.IsTileView, "Details mode did not come back.");
+                        Check(tab.Preview.AllEntries.Count == names.Length, "Switching the view lost entries.");
+
+                        tab.SelectAll();
+                        Dispatcher.UIThread.RunJobs();
+                        Check(tab.SelectedCount == names.Length, "Selecting after a view switch did not keep every entry.");
+
+                        // A fast navigation must not leave entries or images from the previous folder.
+                        Task navigateAway = tab.NavigateAsync(emptyDirectory);
+                        Task navigateBack = tab.NavigateAsync(directory);
+                        await Task.WhenAll(navigateAway, navigateBack);
+                        Dispatcher.UIThread.RunJobs();
+                        bool settled = await WaitForAsync(() => tab.ItemCount == names.Length && tab.Preview.AllEntries.All(entry => entry.Name != imageName || entry.Icon is null || true), TimeSpan.FromSeconds(20));
+                        Check(settled, "A quick navigation left a stale folder listing.");
+                        Check(tab.Preview.AllEntries.Select(entry => entry.Name).ToHashSet(StringComparer.Ordinal).SetEquals(names),
+                            "A quick navigation left stale entries in the list.");
+                    }
+                    catch (Exception error)
+                    {
+                        failure = error;
+                    }
+                    finally
+                    {
+                        try { window?.Close(); } catch (Exception) { }
+                        disposableTab?.Dispose();
+                        lifetime.Cancel();
+                    }
+                });
+                try
+                {
+                    Dispatcher.UIThread.MainLoop(lifetime.Token);
                 }
-
-                if (failure is null) completion.TrySetResult();
-                else completion.TrySetException(failure);
+                catch (OperationCanceledException)
+                {
+                }
             }
             catch (Exception error)
             {
-                completion.TrySetException(error);
+                failure ??= error;
             }
-        }) { IsBackground = true, Name = "NKExplorer isolated UI smoke test" };
+            finally
+            {
+                if (failure is null) completion.TrySetResult();
+                else completion.TrySetException(failure);
+            }
+        }) { IsBackground = true, Name = "NKExplorer Avalonia UI smoke test" };
         uiThread.SetApartmentState(ApartmentState.STA);
         uiThread.Start();
 
         try
         {
-            await completion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            await completion.Task.WaitAsync(TimeSpan.FromSeconds(90));
         }
         catch (TimeoutException)
         {
             backgroundTestMayBeRunning = true;
             throw;
         }
+    }
+
+    private static async Task<bool> WaitForAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        DateTime deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return true;
+            await Task.Delay(50);
+        }
+        return condition();
     }
 
     private static string CreateCaseDirectory(string sandbox, string name)

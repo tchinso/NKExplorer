@@ -1,3 +1,5 @@
+/dist
+
 # Local reverse-engineering toolchain and working data
 .tools/
 .ghidra/
@@ -7,3 +9,6 @@ ghidra_work/
 **/bin/
 **/obj/
 artifacts/
+dist/
+# Local MSBuild temp folder used by the build script
+.tools/buildtemp/
