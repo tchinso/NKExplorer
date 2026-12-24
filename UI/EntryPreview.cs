@@ -30,7 +30,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     private int metadataRequested;
 
     internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null,
-        int generation = 0, int index = -1, bool recentFolder = false)
+        int generation = 0, int index = -1, bool recentFolder = false, bool deleted = false)
     {
         Entry = entry;
         this.cache = cache;
@@ -38,6 +38,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         Generation = generation;
         Index = index;
         isRecentFolder = recentFolder;
+        IsDeleted = deleted;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -45,6 +46,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     public FileEntry Entry { get; }
     public string Name => Entry.Name;
     public string FullPath => Entry.FullPath;
+    public bool IsDeleted { get; }
     internal int Generation { get; }
     internal int Index { get; }
     public string TypeText => typeText ??= Formatting.TypeName(Entry);

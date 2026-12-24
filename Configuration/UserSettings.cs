@@ -13,6 +13,12 @@ public sealed class UserSettings
 
     public HashSet<string> ContextMenuFavoriteIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Display order of starred Windows shell commands.</summary>
+    public List<string> ContextMenuFavoriteOrder { get; set; } = [];
+
+    /// <summary>Last known labels, so command favorites remain recognizable in settings.</summary>
+    public Dictionary<string, string> ContextMenuFavoriteLabels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     public List<string> OpenTabs { get; set; } = [];
 
     public int ActiveTabIndex { get; set; }
@@ -44,6 +50,9 @@ public sealed class UserSettings
     public int ListItemSpacing { get; set; } = 2;
 
     public int TileItemSpacing { get; set; } = 8;
+
+    /// <summary>Tile width before the configured spacing is added.</summary>
+    public int TileSize { get; set; } = 124;
 
     public int SidebarItemSpacing { get; set; }
 

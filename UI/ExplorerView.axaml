@@ -21,6 +21,7 @@
           <TextBlock Grid.Column="1"
                      Text="{Binding Name}"
                      Classes="fileName"
+                     Classes.deleted="{Binding IsDeleted}"
                      ToolTip.Tip="{Binding FullPath}"
                      VerticalAlignment="Center"
                      TextTrimming="CharacterEllipsis" />
@@ -39,19 +40,20 @@
               ToolTip.Tip="{Binding FullPath}"
               Classes.selected="{Binding IsSelected}">
         <StackPanel Spacing="6">
-          <Panel Height="96">
+          <Panel Height="{DynamicResource TileImageSize}">
             <Path Data="{Binding IconGeometry}"
                   Fill="{Binding IconBrush}"
                   Stretch="Uniform"
-                  Width="52"
-                  Height="52"
+                  Width="{DynamicResource TileIconSize}"
+                  Height="{DynamicResource TileIconSize}"
                   HorizontalAlignment="Center"
                   VerticalAlignment="Center"
                   IsVisible="{Binding !HasIcon}" />
-            <Image Source="{Binding Icon}" Stretch="Uniform" MaxWidth="96" MaxHeight="96" IsVisible="{Binding HasIcon}" />
+            <Image Source="{Binding Icon}" Stretch="Uniform" MaxWidth="{DynamicResource TileImageSize}" MaxHeight="{DynamicResource TileImageSize}" IsVisible="{Binding HasIcon}" />
           </Panel>
           <TextBlock Text="{Binding Name}"
                      Classes="tileName"
+                     Classes.deleted="{Binding IsDeleted}"
                      TextWrapping="Wrap"
                      MaxLines="2"
                      TextTrimming="CharacterEllipsis"

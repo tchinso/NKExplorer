@@ -303,8 +303,18 @@ public sealed class SettingsStore
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         settings.ContextMenuFavoriteIds = new HashSet<string>(
-            (settings.ContextMenuFavoriteIds ?? []).Where(id => !string.IsNullOrWhiteSpace(id)),
+            (settings.ContextMenuFavoriteIds ?? []).Where(id => !string.IsNullOrWhiteSpace(id) && !ContextMenuFavorites.IsBuiltIn(id)),
             StringComparer.OrdinalIgnoreCase);
+        settings.ContextMenuFavoriteOrder = (settings.ContextMenuFavoriteOrder ?? [])
+            .Where(id => !string.IsNullOrWhiteSpace(id) && settings.ContextMenuFavoriteIds.Contains(id))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in settings.ContextMenuFavoriteLabels ?? [])
+            if (!string.IsNullOrWhiteSpace(entry.Key) && !string.IsNullOrWhiteSpace(entry.Value) &&
+                settings.ContextMenuFavoriteIds.Contains(entry.Key))
+                labels[entry.Key] = entry.Value;
+        settings.ContextMenuFavoriteLabels = labels;
 
         // Keep the selected tab when empty entries before it are discarded.
         var savedTabs = settings.OpenTabs ?? [];
@@ -318,6 +328,7 @@ public sealed class SettingsStore
         settings.FontSize = Math.Clamp(settings.FontSize, 10, 24);
         settings.ListItemSpacing = Math.Clamp(settings.ListItemSpacing, 0, 24);
         settings.TileItemSpacing = Math.Clamp(settings.TileItemSpacing, 0, 24);
+        settings.TileSize = Math.Clamp(settings.TileSize, 76, 244);
         settings.SidebarItemSpacing = Math.Clamp(settings.SidebarItemSpacing, 0, 24);
         settings.TabSpacing = Math.Clamp(settings.TabSpacing, 0, 24);
         settings.FontFamilyName = string.IsNullOrWhiteSpace(settings.FontFamilyName) ? null : settings.FontFamilyName.Trim();

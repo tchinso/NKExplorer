@@ -204,6 +204,20 @@ internal static class ListingPerformanceTests
             await Task.Delay(80);
             Dispatcher.UIThread.RunJobs();
             Check(!late.HasIcon, "A late icon response from the previous view mode was applied.");
+
+            // Resizing tiles requests a new thumbnail at the chosen display size.
+            int requestedPixels = 0;
+            cache.PixelExtractorOverride = (entry, size, thumbnail, token) =>
+            {
+                requestedPixels = size;
+                return Task.FromResult<ThumbnailPixels?>(new ThumbnailPixels(SolidPixels(4, 4), 4, 4, false));
+            };
+            Check(cache.SetTileImageSize(200), "Changing tile thumbnail size was ignored.");
+            var scaled = new EntryPreview(new FileEntry("scaled.png", @"C:\icons\scaled.png", false, 1,
+                DateTimeOffset.UnixEpoch, FileAttributes.Normal), cache);
+            cache.RequestIcon(scaled);
+            await WaitUntilAsync(() => scaled.HasIcon, TimeSpan.FromSeconds(5), "resized thumbnail did not load");
+            Check(requestedPixels == 200, "The resized tile did not request a matching thumbnail.");
         }
         finally
         {

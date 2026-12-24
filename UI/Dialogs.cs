@@ -16,9 +16,10 @@ internal static class Dialogs
         ShowMessage(owner, title, message, warning: true, confirm: false);
 
     /// <summary>Asks a yes/no question and waits for the answer; closing the dialog means no.</summary>
-    public static async Task<bool> ConfirmAsync(Window owner, string title, string message)
+    public static async Task<bool> ConfirmAsync(Window owner, string title, string message,
+        string okText = "예", string cancelText = "아니요")
     {
-        (Window dialog, Button ok, Button cancel) = BuildMessage(owner, title, message, warning: true, confirm: true);
+        (Window dialog, Button ok, Button cancel) = BuildMessage(owner, title, message, warning: true, confirm: true, okText, cancelText);
         ok.Click += (_, _) => dialog.Close(true);
         cancel.Click += (_, _) => dialog.Close(false);
         return await dialog.ShowDialog<bool>(owner);
@@ -33,7 +34,7 @@ internal static class Dialogs
     }
 
     private static (Window Dialog, Button Ok, Button Cancel) BuildMessage(Window owner, string title, string message,
-        bool warning, bool confirm)
+        bool warning, bool confirm, string okText = "예", string cancelText = "아니요")
     {
         var dialog = new Window
         {
@@ -68,8 +69,8 @@ internal static class Dialogs
         Grid.SetColumn(text, 1);
         body.Children.Add(text);
 
-        var ok = new Button { Content = confirm ? "예" : "확인", MinWidth = 78, IsDefault = confirm };
-        var cancel = new Button { Content = "아니요", MinWidth = 78, IsCancel = true, Margin = new Thickness(8, 0, 0, 0) };
+        var ok = new Button { Content = confirm ? okText : "확인", MinWidth = 78, IsDefault = confirm };
+        var cancel = new Button { Content = cancelText, MinWidth = 78, IsCancel = true, Margin = new Thickness(8, 0, 0, 0) };
         var buttons = new StackPanel
         {
             Orientation = Orientation.Horizontal,

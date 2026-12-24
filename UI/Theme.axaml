@@ -78,6 +78,8 @@
       <x:Double x:Key="TileItemWidth">132</x:Double>
       <Thickness x:Key="TileItemMargin">4</Thickness>
       <x:Double x:Key="TileItemCellWidth">140</x:Double>
+      <x:Double x:Key="TileImageSize">96</x:Double>
+      <x:Double x:Key="TileIconSize">52</x:Double>
     </ResourceDictionary>
   </Styles.Resources>
 
@@ -284,6 +286,10 @@
   </Style>
   <Style Selector="Border.tile.recent.selected TextBlock.tileDetail">
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.fileName.deleted, TextBlock.tileName.deleted, Border.detailsRow.recent TextBlock.fileName.deleted, ListBoxItem:selected Border.detailsRow.recent TextBlock.fileName.deleted, Border.tile.recent.selected TextBlock.tileName.deleted">
+    <Setter Property="Foreground" Value="#E53935" />
+    <Setter Property="TextDecorations" Value="Strikethrough" />
   </Style>
 
   <!-- Tabs -->

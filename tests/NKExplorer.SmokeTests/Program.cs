@@ -1632,6 +1632,7 @@ internal static class Program
                             "A generated context-menu item lost its Unicode header.");
                         await TestWindowsExplorerLauncherAsync();
                         TestContextMenuFavorites();
+                        ShellMenuBehaviorTests.Run();
                         menuHost.Close();
                         menuHost = null;
 
@@ -1691,7 +1692,9 @@ internal static class Program
                             restoredWindow.RecentItems[0] == ExplorerTab.NormalizePath(favoriteDirectory),
                             "The window-scoped recent list was persisted or shared with another window.");
                         await PathAndClickTests.RunClickBehaviorTests(sandbox);
+                        await RecycleViewTests.RunAsync(sandbox);
                         await AdministratorLaunchTests.RunSettingsGeneralTest(sandbox);
+                        FavoriteSettingsTests.Run(sandbox);
                         await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);
                         await SplitViewTests.RunSplitViewUiTests(sandbox);

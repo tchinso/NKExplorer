@@ -38,7 +38,8 @@ internal sealed class PreviewImageCache : IDisposable
     private readonly Queue<string> deferredOrder = new();
     private readonly Dictionary<string, List<EntryPreview>> imageWaiters = new(StringComparer.OrdinalIgnoreCase);
     private readonly int listPixels;
-    private readonly int tilePixels;
+    private readonly double renderScale;
+    private int tilePixels;
     private CancellationTokenSource cancellation = new();
     private DispatcherTimer? deferredTimer;
     private int generation;
@@ -53,9 +54,9 @@ internal sealed class PreviewImageCache : IDisposable
 
     internal PreviewImageCache(double renderScale, PreviewBitmapStore? sharedStore)
     {
-        double scale = renderScale is > 0 and < 8 ? renderScale : 1;
-        listPixels = Math.Clamp((int)Math.Round(ListIconSize * scale), 16, 64);
-        tilePixels = Math.Clamp((int)Math.Round(TileIconSize * scale), 64, 512);
+        this.renderScale = renderScale is > 0 and < 8 ? renderScale : 1;
+        listPixels = Math.Clamp((int)Math.Round(ListIconSize * this.renderScale), 16, 64);
+        tilePixels = Math.Clamp((int)Math.Round(TileIconSize * this.renderScale), 64, 512);
         ownsStore = sharedStore is null;
         imageStore = sharedStore ?? new PreviewBitmapStore(256);
     }
@@ -75,13 +76,27 @@ internal sealed class PreviewImageCache : IDisposable
             tileView = value;
             // Responses from the previous icon size are rejected; metadata and
             // the shared decoded-image store are unaffected.
-            imageGeneration++;
-            pendingImages.Clear();
-            deferred.Clear();
-            deferredOrder.Clear();
-            imageWaiters.Clear();
-            StopDeferredTimer();
+            ResetImageRequests();
         }
+    }
+
+    internal bool SetTileImageSize(double size)
+    {
+        int pixels = Math.Clamp((int)Math.Round(size * renderScale), 64, 512);
+        if (pixels == tilePixels) return false;
+        tilePixels = pixels;
+        if (tileView) ResetImageRequests();
+        return true;
+    }
+
+    private void ResetImageRequests()
+    {
+        imageGeneration++;
+        pendingImages.Clear();
+        deferred.Clear();
+        deferredOrder.Clear();
+        imageWaiters.Clear();
+        StopDeferredTimer();
     }
 
     internal void RequestIcon(EntryPreview preview)
@@ -172,16 +187,17 @@ internal sealed class PreviewImageCache : IDisposable
         try
         {
             bool wantsThumbnail = tileView && !entry.IsDirectory && ThumbnailProvider.IsSupported(entry.FullPath);
+            int pixelsRequested = tileView ? tilePixels : listPixels;
             if (PixelExtractorOverride is { } extractor)
             {
-                pixels = await extractor(entry, wantsThumbnail ? tilePixels : listPixels, wantsThumbnail, token).ConfigureAwait(true);
+                pixels = await extractor(entry, pixelsRequested, wantsThumbnail, token).ConfigureAwait(true);
             }
             else
             {
-                pixels = await thumbnails.GetPixelsAsync(entry.FullPath, wantsThumbnail ? tilePixels : listPixels,
+                pixels = await thumbnails.GetPixelsAsync(entry.FullPath, pixelsRequested,
                     wantsThumbnail, token).ConfigureAwait(true);
                 if (pixels is null && wantsThumbnail)
-                    pixels = await thumbnails.GetPixelsAsync(entry.FullPath, tilePixels, thumbnail: false, token).ConfigureAwait(true);
+                    pixels = await thumbnails.GetPixelsAsync(entry.FullPath, pixelsRequested, thumbnail: false, token).ConfigureAwait(true);
             }
 
             if (disposed || requestGeneration != imageGeneration || token.IsCancellationRequested) return;

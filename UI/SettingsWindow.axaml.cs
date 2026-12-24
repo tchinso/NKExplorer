@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -5,6 +6,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using NKExplorer.Configuration;
+using NKExplorer.Shell;
 
 namespace NKExplorer.UI;
 
@@ -13,6 +15,8 @@ public partial class SettingsWindow : Window
 {
     private const string SystemFontLabel = "시스템 기본값";
     private readonly List<ColorRow> colorRows = [];
+    private readonly ObservableCollection<FavoriteRow> folderFavorites = [];
+    private readonly ObservableCollection<FavoriteRow> menuFavorites = [];
     private readonly UserSettings source;
 
     public SettingsWindow() : this(new UserSettings()) { }
@@ -21,6 +25,10 @@ public partial class SettingsWindow : Window
     {
         source = settings;
         InitializeComponent();
+        FavoriteFolderList.ItemsSource = folderFavorites;
+        ContextFavoriteList.ItemsSource = menuFavorites;
+        FavoriteFolderList.SelectionChanged += (_, _) => UpdateFavoriteButtons();
+        ContextFavoriteList.SelectionChanged += (_, _) => UpdateFavoriteButtons();
         PopulateFonts();
         BuildColorRows();
         LoadFields(settings);
@@ -34,6 +42,10 @@ public partial class SettingsWindow : Window
     {
         ShowHiddenFiles = HiddenBox.IsChecked == true,
         UseTileView = TileBox.IsChecked == true,
+        FavoriteFolders = folderFavorites.Select(row => row.Key).ToList(),
+        ContextMenuFavoriteIds = new HashSet<string>(menuFavorites.Select(row => row.Key), StringComparer.OrdinalIgnoreCase),
+        ContextMenuFavoriteOrder = menuFavorites.Select(row => row.Key).ToList(),
+        ContextMenuFavoriteLabels = menuFavorites.ToDictionary(row => row.Key, row => row.Label, StringComparer.OrdinalIgnoreCase),
         AlwaysRunAsAdministrator = AlwaysAdminBox.IsChecked == true,
         EnableLongPaths = LongPathsBox.IsChecked == true,
         SingleClickOpen = SingleClickBox.IsChecked == true,
@@ -57,8 +69,9 @@ public partial class SettingsWindow : Window
         , RecentFolderBackground = ReadColor("RecentFolderBackground")
     };
 
-    private void LoadFields(UserSettings s)
+    private void LoadFields(UserSettings s, bool loadFavorites = true)
     {
+        if (loadFavorites) LoadFavorites(s);
         AlwaysAdminBox.IsChecked = s.AlwaysRunAsAdministrator;
         LongPathsBox.IsChecked = s.EnableLongPaths;
         SingleClickBox.IsChecked = s.SingleClickOpen;
@@ -79,6 +92,79 @@ public partial class SettingsWindow : Window
         foreach (ColorRow row in colorRows) row.Input.Text = ColorOf(s, row.Key) ?? string.Empty;
         ErrorText.IsVisible = false;
     }
+
+    private void LoadFavorites(UserSettings settings)
+    {
+        folderFavorites.Clear();
+        foreach (string path in settings.FavoriteFolders ?? [])
+            if (!string.IsNullOrWhiteSpace(path)) folderFavorites.Add(new FavoriteRow(path, path));
+
+        menuFavorites.Clear();
+        var ids = settings.ContextMenuFavoriteIds ?? [];
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string id in (settings.ContextMenuFavoriteOrder ?? []).Concat(ids))
+        {
+            if (string.IsNullOrWhiteSpace(id) || ContextMenuFavorites.IsBuiltIn(id) || !ids.Contains(id) || !seen.Add(id)) continue;
+            string? savedLabel = settings.ContextMenuFavoriteLabels is not null &&
+                settings.ContextMenuFavoriteLabels.TryGetValue(id, out string? label) ? label : null;
+            menuFavorites.Add(new FavoriteRow(id, string.IsNullOrWhiteSpace(savedLabel) ? FavoriteLabel(id) : savedLabel));
+        }
+        UpdateFavoriteButtons();
+    }
+
+    private static string FavoriteLabel(string id)
+    {
+        if (id.StartsWith("verb:", StringComparison.OrdinalIgnoreCase))
+        {
+            string verb = id[5..];
+            return MenuTranslations.Translate(verb, verb);
+        }
+        if (id.StartsWith("label:", StringComparison.OrdinalIgnoreCase))
+        {
+            int slash = id.LastIndexOf('/');
+            string label = slash >= 0 ? id[(slash + 1)..] : id[6..];
+            return MenuTranslations.Translate(label, null);
+        }
+        return id;
+    }
+
+    private void UpdateFavoriteButtons()
+    {
+        UpdateButtons(FavoriteFolderList, folderFavorites.Count, FolderUpButton, FolderDownButton, FolderRemoveButton);
+        UpdateButtons(ContextFavoriteList, menuFavorites.Count, ContextUpButton, ContextDownButton, ContextRemoveButton);
+    }
+
+    private static void UpdateButtons(ListBox list, int count, Button up, Button down, Button remove)
+    {
+        int index = list.SelectedIndex;
+        up.IsEnabled = index > 0;
+        down.IsEnabled = index >= 0 && index < count - 1;
+        remove.IsEnabled = index >= 0;
+    }
+
+    private static void MoveFavorite(ObservableCollection<FavoriteRow> rows, ListBox list, int delta)
+    {
+        int index = list.SelectedIndex;
+        int target = index + delta;
+        if (index < 0 || target < 0 || target >= rows.Count) return;
+        rows.Move(index, target);
+        list.SelectedIndex = target;
+    }
+
+    private static void RemoveFavorite(ObservableCollection<FavoriteRow> rows, ListBox list)
+    {
+        int index = list.SelectedIndex;
+        if (index < 0 || index >= rows.Count) return;
+        rows.RemoveAt(index);
+        list.SelectedIndex = Math.Min(index, rows.Count - 1);
+    }
+
+    private void OnFolderUp(object? sender, RoutedEventArgs e) => MoveFavorite(folderFavorites, FavoriteFolderList, -1);
+    private void OnFolderDown(object? sender, RoutedEventArgs e) => MoveFavorite(folderFavorites, FavoriteFolderList, 1);
+    private void OnFolderRemove(object? sender, RoutedEventArgs e) => RemoveFavorite(folderFavorites, FavoriteFolderList);
+    private void OnContextUp(object? sender, RoutedEventArgs e) => MoveFavorite(menuFavorites, ContextFavoriteList, -1);
+    private void OnContextDown(object? sender, RoutedEventArgs e) => MoveFavorite(menuFavorites, ContextFavoriteList, 1);
+    private void OnContextRemove(object? sender, RoutedEventArgs e) => RemoveFavorite(menuFavorites, ContextFavoriteList);
 
     private void PopulateFonts()
     {
@@ -173,7 +259,7 @@ public partial class SettingsWindow : Window
         box.Value is decimal value ? (int)Math.Clamp(Math.Round(value), box.Minimum, box.Maximum) : fallback;
 
     private void OnDefaults(object? sender, RoutedEventArgs e) =>
-        LoadFields(new UserSettings());
+        LoadFields(new UserSettings(), loadFavorites: false);
 
     private void OnOk(object? sender, RoutedEventArgs e)
     {
@@ -197,4 +283,8 @@ public partial class SettingsWindow : Window
     private void OnCancel(object? sender, RoutedEventArgs e) => Close(null);
 
     private sealed record ColorRow(string Key, TextBox Input, Border Swatch);
+    private sealed record FavoriteRow(string Key, string Label)
+    {
+        public override string ToString() => Label;
+    }
 }

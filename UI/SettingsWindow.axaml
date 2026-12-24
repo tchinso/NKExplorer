@@ -22,6 +22,25 @@
         </ScrollViewer>
       </TabItem>
 
+      <TabItem Header="즐겨찾기">
+        <Grid Margin="10,10,10,6" RowDefinitions="Auto,*,12,Auto,*" ColumnDefinitions="*,Auto">
+          <TextBlock Text="폴더 즐겨찾기" Margin="0,0,0,6" />
+          <ListBox x:Name="FavoriteFolderList" Grid.Row="1" MinHeight="80" />
+          <StackPanel Grid.Row="1" Grid.Column="1" Margin="8,0,0,0" Spacing="6">
+            <Button x:Name="FolderUpButton" Content="↑" MinWidth="68" Click="OnFolderUp" ToolTip.Tip="위로 이동" />
+            <Button x:Name="FolderDownButton" Content="↓" MinWidth="68" Click="OnFolderDown" ToolTip.Tip="아래로 이동" />
+            <Button x:Name="FolderRemoveButton" Content="제거" MinWidth="68" Click="OnFolderRemove" />
+          </StackPanel>
+          <TextBlock Grid.Row="3" Text="우클릭 메뉴 즐겨찾기" Margin="0,0,0,6" />
+          <ListBox x:Name="ContextFavoriteList" Grid.Row="4" MinHeight="80" />
+          <StackPanel Grid.Row="4" Grid.Column="1" Margin="8,0,0,0" Spacing="6">
+            <Button x:Name="ContextUpButton" Content="↑" MinWidth="68" Click="OnContextUp" ToolTip.Tip="위로 이동" />
+            <Button x:Name="ContextDownButton" Content="↓" MinWidth="68" Click="OnContextDown" ToolTip.Tip="아래로 이동" />
+            <Button x:Name="ContextRemoveButton" Content="제거" MinWidth="68" Click="OnContextRemove" />
+          </StackPanel>
+        </Grid>
+      </TabItem>
+
       <TabItem Header="기록 및 캐시">
         <ScrollViewer>
           <StackPanel Margin="10,10,10,6" Spacing="12">

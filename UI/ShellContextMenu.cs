@@ -11,6 +11,7 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using NKExplorer.Configuration;
 using NKExplorer.Shell;
 using ShapePath = Avalonia.Controls.Shapes.Path;
 
@@ -25,34 +26,58 @@ internal static class ShellContextMenu
 {
     public static void Show(Window owner, string[] paths, PixelPoint screenLocation,
         ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken,
-        IReadOnlyList<ShellContextAppCommand>? appCommands = null)
+        IReadOnlyList<ShellContextAppCommand>? appCommands = null,
+        IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
         if (paths.Length == 0) return;
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         string[] selection = (string[])paths.Clone();
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken, appCommands);
+            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken, appCommands,
+            favoriteOrder, favoriteLabels);
     }
 
     public static void ShowBackground(Window owner, string directoryPath, PixelPoint screenLocation,
-        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken)
+        ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken,
+        IReadOnlyList<ShellContextAppCommand>? appCommands = null,
+        IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location), cancellationToken);
+            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location), cancellationToken,
+            appCommands, favoriteOrder, favoriteLabels);
+    }
+
+    /// <summary>Shows app commands for cached entries which no longer have shell objects.</summary>
+    public static void ShowAppOnly(Window owner, PixelPoint location, IReadOnlyList<ShellContextAppCommand> commands)
+    {
+        var menu = new ContextMenu
+        {
+            Placement = PlacementMode.AnchorAndGravity,
+            PlacementAnchor = PopupAnchor.TopLeft,
+            PlacementGravity = PopupGravity.BottomRight,
+            PlacementTarget = owner
+        };
+        AvaloniaPoint local = owner.PointToClient(location);
+        menu.PlacementRect = new Rect(local.X, local.Y, 1, 1);
+        AddAppCommands(menu.Items, commands);
+        if (menu.Items.Count > 0 && menu.Items[^1] is Separator) menu.Items.RemoveAt(menu.Items.Count - 1);
+        if (menu.Items.Count > 0) menu.Open(owner);
     }
 
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
 
     private static void ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
         Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken,
-        IReadOnlyList<ShellContextAppCommand>? appCommands = null)
+        IReadOnlyList<ShellContextAppCommand>? appCommands = null,
+        IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
         try
         {
-            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken, appCommands);
+            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken,
+                appCommands, favoriteOrder, favoriteLabels);
             presenter.Show(location);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
@@ -83,7 +108,8 @@ internal static class ShellContextMenu
 
         internal MenuPresenter(Window owner, Func<ShellMenuSession> createSession,
             ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken,
-            IReadOnlyList<ShellContextAppCommand>? appCommands = null)
+            IReadOnlyList<ShellContextAppCommand>? appCommands = null,
+            IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
         {
             this.owner = owner;
             this.favorites = favorites;
@@ -92,13 +118,16 @@ internal static class ShellContextMenu
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
             worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
             builder = new ShellMenuBuilder(favorites, saveFavorites,
-                command => Invoke(session => session.Invoke(command)),
+                command => Invoke(session => InvokeShellCommand(session, command)),
                 () =>
                 {
                     DrawingPoint position = CursorScreenPosition();
-                    Invoke(session => session.ShowOriginal(position, cancellationToken));
+                    bool addPaste = appCommands?.Any(command => command.ShellVerb == "paste" && command.IsEnabled) == true;
+                    Invoke(session => session.ShowOriginal(position, cancellationToken, addPaste,
+                        command => InvokeAppCommand(session, command)));
                 },
-                exception => Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}"));
+                exception => Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}"),
+                favoriteOrder, favoriteLabels);
             root.Closed += (_, _) =>
             {
                 closed = true;
@@ -135,6 +164,21 @@ internal static class ShellContextMenu
             worker.Invoke(action);
         }
 
+        private void InvokeShellCommand(ShellMenuSession session, uint command)
+        {
+            if (!InvokeAppCommand(session, command)) session.Invoke(command);
+        }
+
+        private bool InvokeAppCommand(ShellMenuSession session, uint command)
+        {
+            string? verb = command == ShellMenuSession.AppPasteCommand ? "paste" : session.GetVerb(command);
+            ShellContextAppCommand? app = appCommands?.FirstOrDefault(item =>
+                item.ShellVerb is not null && string.Equals(item.ShellVerb, verb, StringComparison.OrdinalIgnoreCase));
+            if (app is null) return false;
+            if (app.IsEnabled) synchronizationContext.Post(_ => app.Invoke(), null);
+            return true;
+        }
+
         private void ShowError(Exception exception)
         {
             if (closed)
@@ -166,12 +210,13 @@ internal static class ShellContextMenu
         if (commands is not { Count: > 0 }) return;
         foreach (ShellContextAppCommand command in commands)
         {
+            if (!command.Visible) continue;
             Action invoke = command.Invoke;
-            var item = new MenuItem { Header = command.Header };
+            var item = new MenuItem { Header = command.Header, IsEnabled = command.IsEnabled };
             item.Click += (_, _) => invoke();
             target.Add(item);
         }
-        target.Add(new Separator());
+        if (commands.Any(command => command.Visible)) target.Add(new Separator());
     }
 
     /// <summary>Root items while the shell menu is loading; app commands stay at the top.</summary>
@@ -210,24 +255,36 @@ internal static class ShellContextMenu
         private readonly Action<uint> invokeCommand;
         private readonly Action showOriginal;
         private readonly Action<Exception>? saveFailed;
+        private readonly IList<string>? favoriteOrder;
+        private readonly IDictionary<string, string>? favoriteLabels;
         private readonly Dictionary<string, List<FavoriteMenuItem>> starredItems = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> currentLabels = new(StringComparer.OrdinalIgnoreCase);
 
         internal ShellMenuBuilder(ISet<string> favorites, Action saveFavorites, Action<uint> invokeCommand,
-            Action showOriginal, Action<Exception>? saveFailed = null)
+            Action showOriginal, Action<Exception>? saveFailed = null,
+            IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
         {
             this.favorites = favorites;
             this.saveFavorites = saveFavorites;
             this.invokeCommand = invokeCommand;
             this.showOriginal = showOriginal;
             this.saveFailed = saveFailed;
+            this.favoriteOrder = favoriteOrder;
+            this.favoriteLabels = favoriteLabels;
         }
 
         internal List<MenuItem> Build(IReadOnlyList<ShellMenuEntry> entries)
         {
             starredItems.Clear();
+            currentLabels.Clear();
             var result = new List<MenuItem>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ShellMenuEntry favorite in EnumerateFavorites(entries, seen))
+            List<ShellMenuEntry> found = EnumerateFavorites(entries, seen).ToList();
+            var order = (favoriteOrder ?? Array.Empty<string>())
+                .Select((key, index) => (key, index))
+                .GroupBy(item => item.key, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First().index, StringComparer.OrdinalIgnoreCase);
+            foreach (ShellMenuEntry favorite in found.OrderBy(entry => order.GetValueOrDefault(entry.Key, int.MaxValue)))
             {
                 MenuItem? item = CreateItem(favorite, showFavoriteStars: false);
                 if (item is not null) result.Add(item);
@@ -249,7 +306,7 @@ internal static class ShellContextMenu
             foreach (ShellMenuEntry entry in entries)
             {
                 if (entry.IsSeparator) continue;
-                if (favorites.Contains(entry.Key) && seen.Add(entry.Key)) yield return entry;
+                if (favorites.Contains(entry.Key) && !ContextMenuFavorites.IsBuiltIn(entry.Key) && seen.Add(entry.Key)) yield return entry;
                 foreach (ShellMenuEntry child in EnumerateFavorites(entry.Children, seen)) yield return child;
             }
         }
@@ -274,6 +331,10 @@ internal static class ShellContextMenu
 
         private MenuItem? CreateItem(ShellMenuEntry entry, bool showFavoriteStars)
         {
+            currentLabels.TryAdd(entry.Key, entry.Text);
+            if (favoriteLabels is not null && favorites.Contains(entry.Key) && !ContextMenuFavorites.IsBuiltIn(entry.Key))
+                favoriteLabels[entry.Key] = entry.Text;
+            showFavoriteStars &= !ContextMenuFavorites.IsBuiltIn(entry.Key);
             bool starred = favorites.Contains(entry.Key);
             var item = new FavoriteMenuItem(entry.Text.Replace("_", "__", StringComparison.Ordinal),
                 showStar: showFavoriteStars, starred: starred, shellEnabled: entry.Enabled,
@@ -301,15 +362,24 @@ internal static class ShellContextMenu
         /// <summary>Toggles one command key and synchronizes every visible star for that key.</summary>
         internal void ToggleFavorite(string key)
         {
+            if (ContextMenuFavorites.IsBuiltIn(key)) return;
             bool starred;
             if (favorites.Contains(key))
             {
                 favorites.Remove(key);
+                if (favoriteOrder is not null)
+                {
+                    for (int index = favoriteOrder.Count - 1; index >= 0; index--)
+                        if (string.Equals(favoriteOrder[index], key, StringComparison.OrdinalIgnoreCase)) favoriteOrder.RemoveAt(index);
+                }
+                favoriteLabels?.Remove(key);
                 starred = false;
             }
             else
             {
                 favorites.Add(key);
+                if (favoriteOrder is not null && !favoriteOrder.Contains(key, StringComparer.OrdinalIgnoreCase)) favoriteOrder.Add(key);
+                if (favoriteLabels is not null && currentLabels.TryGetValue(key, out string? label)) favoriteLabels[key] = label;
                 starred = true;
             }
             if (starredItems.TryGetValue(key, out List<FavoriteMenuItem>? items))
@@ -453,4 +523,5 @@ internal sealed class DispatcherSynchronizationContext : SynchronizationContext
 }
 
 /// <summary>An app-owned command shown at the top of the shell context menu.</summary>
-internal sealed record ShellContextAppCommand(string Header, Action Invoke);
+internal sealed record ShellContextAppCommand(string Header, Action Invoke,
+    bool IsEnabled = true, string? ShellVerb = null, bool Visible = true);

@@ -25,6 +25,7 @@ internal static class PreferencesTests
             "New font preference defaults changed.");
         Check(defaults.ListItemSpacing == 2 && defaults.TileItemSpacing == 8 && defaults.SidebarItemSpacing == 0 &&
             defaults.TabSpacing == 2, "New spacing defaults changed.");
+        Check(defaults.TileSize == 124, "The default tile size changed.");
         Check(defaults.TabBackground is null && defaults.SidebarBackground is null &&
             defaults.ExplorerBackground is null && defaults.NavigationBackground is null &&
             defaults.StatusBackground is null, "Area backgrounds must default to the system theme.");
@@ -39,6 +40,7 @@ internal static class PreferencesTests
             FontSize = 200,
             ListItemSpacing = -5,
             TileItemSpacing = 99,
+            TileSize = 500,
             SidebarItemSpacing = -1,
             TabSpacing = 50,
             FontFamilyName = "   ",
@@ -63,6 +65,7 @@ internal static class PreferencesTests
             "Minimum/maximum bounds were not applied to cache, recent and font size.");
         Check(clamped.ListItemSpacing == 0 && clamped.TileItemSpacing == 24 && clamped.SidebarItemSpacing == 0 &&
             clamped.TabSpacing == 24, "Spacing bounds were not applied.");
+        Check(clamped.TileSize == 244, "Tile size was not clamped.");
         Check(clamped.FontFamilyName is null, "A blank font name was not normalized to the system default.");
         Check(clamped.TabBackground == "#ABCDEF" && clamped.SidebarBackground is null &&
             clamped.ExplorerBackground is null && clamped.NavigationBackground is null &&

@@ -47,10 +47,13 @@ internal static class AppearanceResources
         window.Resources["TabItemMargin"] = new Thickness(0, 4, tabSpacing, 0);
 
         int tileSpacing = Math.Clamp(settings.TileItemSpacing, 0, 24);
-        double tileWidth = 124 + tileSpacing;
+        double size = Math.Clamp(settings.TileSize, 76, 244);
+        double tileWidth = size + tileSpacing;
         window.Resources["TileItemWidth"] = tileWidth;
         window.Resources["TileItemMargin"] = new Thickness(tileSpacing / 2.0);
         window.Resources["TileItemCellWidth"] = tileWidth + tileSpacing;
+        window.Resources["TileImageSize"] = size - 28;
+        window.Resources["TileIconSize"] = (size - 28) * 52 / 96;
     }
 
     /// <summary>Applies the four configurable area backgrounds and per-area text contrast.</summary>

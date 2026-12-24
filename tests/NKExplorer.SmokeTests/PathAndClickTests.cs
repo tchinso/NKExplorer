@@ -9,6 +9,7 @@ using NKExplorer.FileOperations;
 using NKExplorer.UI;
 using static NKExplorer.SmokeTests.Program;
 using Color = Avalonia.Media.Color;
+using Button = Avalonia.Controls.Button;
 
 namespace NKExplorer.SmokeTests;
 
@@ -307,6 +308,25 @@ internal static class PathAndClickTests
             Check(window.Resources.TryGetValue("TileItemWidth", out object? tileWidth) &&
                 tileWidth is double width && Math.Abs(width - (124 + 16)) < 0.01,
                 "The tile item width resource did not match the spacing calculation.");
+
+            Button viewToggle = window.FindControl<Button>("ViewToggleButton")!;
+            Button increaseTile = window.FindControl<Button>("TileLargerButton")!;
+            viewToggle.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Check(window.FindControl<StackPanel>("TileSizeControls")!.IsVisible,
+                "Tile size controls were not shown in tile mode.");
+            increaseTile.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            Check(window.SettingsForTests.TileSize == 148 && Math.Abs(tab.Preview.TileCellWidth - (148 + 2 * 16)) < 0.01 &&
+                window.Resources.TryGetValue("TileImageSize", out object? tileImage) && tileImage is double imageSize && imageSize == 120 &&
+                store.Load().TileSize == 148, "Changing tile size did not update layout, image size, and saved preferences.");
+            window.ChangeTileSize(1000);
+            Check(window.SettingsForTests.TileSize == 244, "Tile size exceeded its upper bound.");
+            window.ChangeTileSize(-1000);
+            Check(window.SettingsForTests.TileSize == 76, "Tile size fell below its lower bound.");
+            window.ChangeTileSize(48);
+            viewToggle.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Check(!window.FindControl<StackPanel>("TileSizeControls")!.IsVisible,
+                "Tile size controls remained visible in list mode.");
 
             window.SettingsForTests.HighlightRecentFolders = true;
             await window.ApplySettingsAsync();

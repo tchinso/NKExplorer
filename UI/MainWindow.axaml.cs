@@ -189,7 +189,7 @@ public sealed partial class MainWindow : Window
             settings.EnableLongPaths, imageStore);
         if (settings.UseTileView) tab.SetTileView(true);
         tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
-        tab.Preview.SetTileCellWidth(124 + 2.0 * settings.TileItemSpacing);
+        tab.SetTileSize(settings.TileSize, settings.TileItemSpacing);
         tab.StateChanged += OnTabStateChanged;
         tab.LocationChanged += OnTabLocationChanged;
         tab.ActivateSelection += async selected => await OpenSelectionAsync(selected);
@@ -387,10 +387,27 @@ public sealed partial class MainWindow : Window
     private void UpdateViewToggle()
     {
         bool tile = settings.UseTileView;
+        TileSizeControls.IsVisible = tile;
+        TileSmallerButton.IsEnabled = settings.TileSize > 76;
+        TileLargerButton.IsEnabled = settings.TileSize < 244;
         ViewToggleButton.Content = new ShapePath { Data = Geometry.Parse(tile ? "M4 6.5h16M4 12h16M4 17.5h16" : "M4 4h7v7H4ZM13 4h7v7h-7ZM4 13h7v7H4ZM13 13h7v7h-7Z") };
         ToolTip.SetTip(ViewToggleButton, tile ? "목록 보기로 전환" : "타일 보기로 전환");
         ListViewMenu.ToggleType = MenuItemToggleType.None;
         TileViewMenu.ToggleType = MenuItemToggleType.None;
+    }
+
+    private void OnTileSmaller(object? sender, RoutedEventArgs e) => ChangeTileSize(-24);
+    private void OnTileLarger(object? sender, RoutedEventArgs e) => ChangeTileSize(24);
+
+    internal void ChangeTileSize(int delta)
+    {
+        int size = Math.Clamp(settings.TileSize + delta, 76, 244);
+        if (size == settings.TileSize) return;
+        settings.TileSize = size;
+        AppearanceResources.Apply(this, settings);
+        foreach (ExplorerTab tab in AllPanes.ToArray()) tab.SetTileSize(size, settings.TileItemSpacing);
+        UpdateViewToggle();
+        SaveSettings();
     }
 
     private void UpdateHiddenMenu()
@@ -662,7 +679,22 @@ public sealed partial class MainWindow : Window
         SaveSettings();
     }
 
-    private void OnWindowPointerPressed(object? sender, PointerPressedEventArgs e) => CancelContextMenu();
+    private async void OnWindowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        CancelContextMenu();
+        PointerUpdateKind kind = e.GetCurrentPoint(this).Properties.PointerUpdateKind;
+        if (ActiveTab is not { } tab) return;
+        if (kind == PointerUpdateKind.XButton1Pressed)
+        {
+            e.Handled = true;
+            await tab.GoBackAsync();
+        }
+        else if (kind == PointerUpdateKind.XButton2Pressed)
+        {
+            e.Handled = true;
+            await tab.GoForwardAsync();
+        }
+    }
 
     /// <summary>Starts a new shell-menu request and cancels the previous one.</summary>
     private CancellationTokenSource BeginContextMenuRequest()
@@ -692,7 +724,7 @@ public sealed partial class MainWindow : Window
     private void ShowContextMenu(ExplorerTab tab, ExplorerContextRequest request)
     {
         if (tab.CurrentPath is null) return;
-        IReadOnlyList<FileEntry> selectedEntries = tab.SelectedEntries();
+        IReadOnlyList<FileEntry> selectedEntries = tab.SelectedLiveEntries();
         string[] selection = selectedEntries.Select(entry => entry.FullPath).ToArray();
         if (!request.Background && selection.Length > 1 && HasDifferentParents(selection))
         {
@@ -703,21 +735,56 @@ public sealed partial class MainWindow : Window
         }
 
         ExplorerWorkspace? workspace = WorkspaceOf(tab);
-        IReadOnlyList<ShellContextAppCommand>? appCommands =
-            BuildFolderOpenCommands(workspace, tab, request.Background, selectedEntries);
+        var appCommands = new List<ShellContextAppCommand>();
+        if (BuildFolderOpenCommands(workspace, tab, request.Background, selectedEntries) is { } folderCommands)
+            appCommands.AddRange(folderCommands);
+        if (request.Background)
+        {
+            bool canPaste;
+            try { canPaste = WindowsClipboard.TryReadFileDrop(out _, out _); }
+            catch (ExternalException) { canPaste = false; }
+            appCommands.Add(new ShellContextAppCommand("붙여넣기",
+                () => _ = RunForContextTabAsync(tab, PasteAsync), canPaste, "paste"));
+        }
+        else
+        {
+            appCommands.Add(new ShellContextAppCommand("이름 변경",
+                () => _ = RunForContextTabAsync(tab, RenameAsync),
+                selectedEntries.Count == 1 && tab.SelectedEntries().Count == 1, "rename"));
+            appCommands.Add(new ShellContextAppCommand("삭제 취소",
+                () => _ = UndoDeleteAsync(tab), tab.CanUndoDeleteSelection));
+            appCommands.Add(new ShellContextAppCommand("이름 바꾸기 취소",
+                () => _ = UndoRenameAsync(tab), tab.CanUndoRenameSelection));
+            // Route the shell's delete verb through the app so its temporary
+            // deleted-row cache and undo remain available for every entry point.
+            appCommands.Add(new ShellContextAppCommand("삭제",
+                () => _ = RunForContextTabAsync(tab, DeleteAsync), selectedEntries.Count > 0, "delete", Visible: false));
+        }
 
         CancellationTokenSource cancellation = BeginContextMenuRequest();
         try
         {
             if (request.Background)
                 ShellContextMenu.ShowBackground(this, tab.CurrentPath, request.ScreenPoint,
-                    settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token);
+                    settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token, appCommands,
+                    settings.ContextMenuFavoriteOrder, settings.ContextMenuFavoriteLabels);
+            else if (selection.Length == 0)
+                ShellContextMenu.ShowAppOnly(this, request.ScreenPoint, appCommands);
             else
                 ShellContextMenu.Show(this, selection,
                     request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token,
-                    appCommands);
+                    appCommands, settings.ContextMenuFavoriteOrder, settings.ContextMenuFavoriteLabels);
         }
         catch (Exception exception) { ShowError("메뉴를 열 수 없습니다.", exception); }
+    }
+
+    private async Task RunForContextTabAsync(ExplorerTab tab, Func<Task> action)
+    {
+        ExplorerWorkspace? workspace = WorkspaceOf(tab);
+        if (workspace is null || tab.IsDisposed) return;
+        if (!ReferenceEquals(workspace, activeWorkspace) || !ReferenceEquals(tab, ActiveTab))
+            await ActivateWorkspaceAsync(workspace, tab);
+        if (!tab.IsDisposed && ReferenceEquals(tab, ActiveTab)) await action();
     }
 
     /// <summary>
@@ -784,7 +851,7 @@ public sealed partial class MainWindow : Window
 
     private async Task OpenSelectionAsync(ExplorerTab tab)
     {
-        IReadOnlyList<FileEntry> selected = tab.SelectedEntries();
+        IReadOnlyList<FileEntry> selected = tab.SelectedLiveEntries();
         if (selected.Count == 0) return;
         if (selected.Count == 1 && selected[0].IsDirectory) { await tab.NavigateAsync(selected[0].FullPath); return; }
         foreach (FileEntry entry in selected)
@@ -813,11 +880,11 @@ public sealed partial class MainWindow : Window
         // A snapshot taken where no watcher could be created is only as fresh as
         // its completion, so a user refresh drops it instead of trusting it.
         indexCache.InvalidatePointInTime(tab.CurrentPath);
-        return tab.ReloadAsync();
+        return tab.RefreshAsync();
     }
     private void CopySelection(bool cut)
     {
-        string[] paths = ActiveTab?.SelectedEntries().Select(entry => entry.FullPath).ToArray() ?? [];
+        string[] paths = ActiveTab?.SelectedLiveEntries().Select(entry => entry.FullPath).ToArray() ?? [];
         if (paths.Length == 0) return;
         try { WindowsClipboard.CopyFiles(paths, cut); }
         catch (ExternalException exception) { ShowError("클립보드에 복사할 수 없습니다.", exception); }
@@ -825,7 +892,7 @@ public sealed partial class MainWindow : Window
 
     private void CopyPaths()
     {
-        string[] paths = ActiveTab?.SelectedEntries().Select(entry => entry.FullPath).ToArray() ?? [];
+        string[] paths = ActiveTab?.SelectedLiveEntries().Select(entry => entry.FullPath).ToArray() ?? [];
         if (paths.Length == 0 && ActiveTab?.CurrentPath is { } current) paths = [current];
         if (paths.Length == 0) return;
         try { WindowsClipboard.SetText(string.Join(Environment.NewLine, paths)); }
@@ -852,27 +919,51 @@ public sealed partial class MainWindow : Window
     private async Task DeleteAsync()
     {
         ExplorerTab? tab = ActiveTab;
-        string[] paths = tab?.SelectedEntries().Select(entry => entry.FullPath).ToArray() ?? [];
-        if (paths.Length == 0) return;
-        if (!await Dialogs.ConfirmAsync(this, "삭제", $"선택한 {paths.Length:N0}개 항목을 삭제하시겠습니까?")) return;
-        if (tab is not { IsDisposed: false } || !tab.SelectedEntries().Select(entry => entry.FullPath).SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
-        try
+        FileEntry[] selected = tab?.SelectedLiveEntries().ToArray() ?? [];
+        if (selected.Length == 0 || tab is null) return;
+        int location = tab.LocationVersion;
+        int cacheVersion = tab.DeletionCacheVersion;
+        if (!await Dialogs.ConfirmAsync(this, "삭제", $"선택한 {selected.Length:N0}개 항목을 삭제하시겠습니까?")) return;
+        if (tab.IsDisposed || tab.LocationVersion != location ||
+            !tab.SelectedLiveEntries().Select(entry => entry.FullPath)
+                .SequenceEqual(selected.Select(entry => entry.FullPath), StringComparer.OrdinalIgnoreCase)) return;
+
+        foreach (FileEntry entry in selected)
         {
-            if (await ShellFileOperations.DeleteAsync(paths, Handle) && tab is { IsDisposed: false })
-                await tab.ReloadAsync();
+            try
+            {
+                RecycleFileOperations.DeleteResult result = await RecycleFileOperations.RecycleAsync(entry.FullPath, Handle);
+                if (result.NeedsConfirmation)
+                {
+                    bool confirmed = await Dialogs.ConfirmAsync(this, "삭제",
+                        $"{entry.Name} 을 휴지통에 넣을 수 없습니다. 삭제하면 되돌릴 수 없습니다. 정말로 삭제하시겠습니까? 정말로 삭제하려면 '확인'을 누르세요.",
+                        "확인", "취소");
+                    if (!confirmed) continue;
+                    if (await RecycleFileOperations.DeletePermanentlyAsync(entry.FullPath, Handle) &&
+                        !tab.IsDisposed && tab.LocationVersion == location) await tab.ReloadAsync();
+                }
+                else if (result.Deleted && !tab.IsDisposed && tab.LocationVersion == location)
+                {
+                    if (result.RecycledItem is not null && tab.DeletionCacheVersion == cacheVersion)
+                        await tab.RememberDeletedAsync(entry, result.RecycledItem);
+                    else await tab.ReloadAsync();
+                }
+            }
+            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            { ShowError("삭제를 완료할 수 없습니다.", exception); }
         }
-        catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException)
-        { ShowError("삭제를 완료할 수 없습니다.", exception); }
     }
 
     private async Task RenameAsync()
     {
         ExplorerTab? tab = ActiveTab;
-        IReadOnlyList<FileEntry>? selected = tab?.SelectedEntries();
+        IReadOnlyList<FileEntry>? selected = tab?.SelectedLiveEntries();
         if (selected?.Count != 1) return;
         FileEntry entry = selected[0];
+        int location = tab!.LocationVersion;
         string? name = await Dialogs.PromptAsync(this, "이름 바꾸기", entry.Name);
-        if (tab is not { IsDisposed: false } || !tab.SelectedEntries().Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))) return;
+        if (tab is not { IsDisposed: false } || tab.LocationVersion != location ||
+            !tab.SelectedLiveEntries().Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))) return;
         if (name is null || name == entry.Name) return;
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -881,11 +972,54 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            if (await ShellFileOperations.RenameAsync(entry.FullPath, name, Handle) && tab is { IsDisposed: false })
+            if (await ShellFileOperations.RenameAsync(entry.FullPath, name, Handle) && tab is { IsDisposed: false } && tab.LocationVersion == location)
+            {
+                string newPath = Path.Combine(Path.GetDirectoryName(entry.FullPath)!, name);
+                if (File.Exists(newPath) || Directory.Exists(newPath)) tab.RememberRename(entry.FullPath, newPath);
                 await tab.ReloadAsync();
+            }
         }
         catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException)
         { ShowError("이름을 바꿀 수 없습니다.", exception); }
+    }
+
+    private async Task UndoDeleteAsync(ExplorerTab tab)
+    {
+        int location = tab.LocationVersion;
+        int cacheVersion = tab.DeletionCacheVersion;
+        foreach ((FileEntry entry, RecycleFileOperations.Token token) in tab.SelectedDeletedEntries())
+        {
+            try
+            {
+                if (await RecycleFileOperations.RestoreAsync(token, entry.FullPath, Handle) &&
+                    !tab.IsDisposed && tab.LocationVersion == location && tab.DeletionCacheVersion == cacheVersion)
+                    await tab.ForgetDeletedAsync(entry.FullPath);
+            }
+            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            { ShowError("삭제를 취소할 수 없습니다.", exception); }
+        }
+    }
+
+    private async Task UndoRenameAsync(ExplorerTab tab)
+    {
+        int location = tab.LocationVersion;
+        foreach ((FileEntry entry, string previousPath) in tab.SelectedRenamedEntries())
+        {
+            try
+            {
+                if (!string.Equals(entry.FullPath, previousPath, StringComparison.OrdinalIgnoreCase) &&
+                    (File.Exists(previousPath) || Directory.Exists(previousPath)))
+                    throw new IOException("이전 이름과 같은 항목이 이미 있습니다.");
+                if (await ShellFileOperations.RenameAsync(entry.FullPath, Path.GetFileName(previousPath), Handle) &&
+                    !tab.IsDisposed && tab.LocationVersion == location)
+                {
+                    tab.ForgetRename(entry.FullPath);
+                    await tab.ReloadAsync();
+                }
+            }
+            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            { ShowError("이름 바꾸기를 취소할 수 없습니다.", exception); }
+        }
     }
 
     private async Task CreateFolderAsync()
@@ -1054,6 +1188,10 @@ public sealed partial class MainWindow : Window
     {
         to.ShowHiddenFiles = from.ShowHiddenFiles;
         to.UseTileView = from.UseTileView;
+        to.FavoriteFolders = [.. from.FavoriteFolders];
+        to.ContextMenuFavoriteIds = new HashSet<string>(from.ContextMenuFavoriteIds, StringComparer.OrdinalIgnoreCase);
+        to.ContextMenuFavoriteOrder = [.. from.ContextMenuFavoriteOrder];
+        to.ContextMenuFavoriteLabels = new Dictionary<string, string>(from.ContextMenuFavoriteLabels, StringComparer.OrdinalIgnoreCase);
         to.AlwaysRunAsAdministrator = from.AlwaysRunAsAdministrator;
         to.EnableLongPaths = from.EnableLongPaths;
         to.SingleClickOpen = from.SingleClickOpen;
@@ -1084,7 +1222,7 @@ public sealed partial class MainWindow : Window
         AppearanceResources.ApplyAreaBackgrounds(this, settings);
         imageStore.SetBudget(settings.PreviewCacheSizeMB);
         recentDirectories.SetLimit(settings.RecentLimit);
-        RebuildRecent();
+        RebuildSidebar();
         UpdateHiddenMenu();
         UpdateViewToggle();
         foreach (ExplorerTab tab in AllPanes.ToArray())
@@ -1094,7 +1232,7 @@ public sealed partial class MainWindow : Window
             await tab.SetShowHiddenAsync(settings.ShowHiddenFiles);
             tab.RefreshRecentHighlights();
             tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
-            tab.Preview.SetTileCellWidth(124 + 2.0 * settings.TileItemSpacing);
+            tab.SetTileSize(settings.TileSize, settings.TileItemSpacing);
         }
         foreach (ExplorerWorkspace workspace in workspaces.ToArray()) workspace.Host?.Refresh();
         UpdateControls();

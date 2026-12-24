@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using NKExplorer.Core;
+using NKExplorer.FileOperations;
 
 namespace NKExplorer.UI;
 
@@ -18,12 +19,16 @@ internal sealed class ExplorerTab : IDisposable
     private CancellationTokenSource? viewCancellation;
     private FileSystemWatcher? watcher;
     private List<FileEntry> allEntries = [];
+    private readonly Dictionary<string, DeletedEntry> deletedEntries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> previousNames = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<EntryPreview> visibleEntries = Array.Empty<EntryPreview>();
     private int historyIndex = -1;
     private int viewVersion;
     private int contentGeneration;
     private int sourceVersion;
     private int watcherVersion;
+    private int locationVersion;
+    private int deletionCacheVersion;
     private int refreshQueued;
     private int sortColumn;
     private bool descending;
@@ -101,9 +106,67 @@ internal sealed class ExplorerTab : IDisposable
     /// <summary>True while a media column sorts read shell properties for the whole filtered list.</summary>
     public bool IsCollectingMetadata => collectingMetadata;
     public bool LongPathsEnabled { get => longPathsEnabled; set => longPathsEnabled = value; }
+    internal int LocationVersion => locationVersion;
+    internal int DeletionCacheVersion => deletionCacheVersion;
 
     public IReadOnlyList<FileEntry> SelectedEntries() =>
         Preview.SelectedPreviews.Select(preview => preview.Entry).ToArray();
+
+    /// <summary>Deleted placeholders are selectable for undo but are not filesystem items.</summary>
+    public IReadOnlyList<FileEntry> SelectedLiveEntries() =>
+        Preview.SelectedPreviews.Where(preview => !preview.IsDeleted).Select(preview => preview.Entry).ToArray();
+
+    public bool CanUndoDeleteSelection => Preview.SelectedPreviews.Any(preview =>
+        preview.IsDeleted && deletedEntries.TryGetValue(preview.FullPath, out DeletedEntry? deleted) && deleted.Token is not null);
+    public bool CanUndoRenameSelection => Preview.SelectedPreviews.Any(preview =>
+        !preview.IsDeleted && previousNames.ContainsKey(preview.FullPath));
+
+    internal IReadOnlyList<(FileEntry Entry, RecycleFileOperations.Token Token)> SelectedDeletedEntries() =>
+        Preview.SelectedPreviews.Where(preview => preview.IsDeleted)
+            .Select(preview => deletedEntries.GetValueOrDefault(preview.FullPath))
+            .Where(deleted => deleted?.Token is not null)
+            .Select(deleted => (deleted!.Entry, deleted.Token!)).ToArray();
+
+    internal IReadOnlyList<(FileEntry Entry, string PreviousPath)> SelectedRenamedEntries() =>
+        Preview.SelectedPreviews.Where(preview => !preview.IsDeleted && previousNames.ContainsKey(preview.FullPath))
+            .Select(preview => (preview.Entry, previousNames[preview.FullPath])).ToArray();
+
+    internal void RememberRename(string oldPath, string newPath) => previousNames[newPath] = oldPath;
+    internal void ForgetRename(string currentPath) => previousNames.Remove(currentPath);
+
+    internal async Task RememberDeletedAsync(FileEntry entry, RecycleFileOperations.Token? token)
+    {
+        if (File.Exists(entry.FullPath) || Directory.Exists(entry.FullPath)) return;
+        deletedEntries[entry.FullPath] = new DeletedEntry(entry, token);
+        if (string.Equals(Path.GetDirectoryName(entry.FullPath), CurrentPath, StringComparison.OrdinalIgnoreCase) &&
+            !allEntries.Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)))
+            allEntries = [.. allEntries, entry];
+        InvalidateSource();
+        await ApplyViewAsync();
+    }
+
+    internal async Task ForgetDeletedAsync(string path)
+    {
+        deletedEntries.Remove(path);
+        await ReloadAsync();
+    }
+
+    /// <summary>Explicit user refresh clears the temporary deletion placeholders.</summary>
+    internal Task RefreshAsync()
+    {
+        deletionCacheVersion++;
+        deletedEntries.Clear();
+        return ReloadAsync();
+    }
+
+    private void InvalidateSource()
+    {
+        sourceVersion++;
+        sortedBase = null;
+        previousFiltered = null;
+        previousBase = null;
+        previousFilter = string.Empty;
+    }
 
     public Task NavigateAsync(string path)
     {
@@ -200,6 +263,16 @@ internal sealed class ExplorerTab : IDisposable
         StateChanged?.Invoke(this);
     }
 
+    /// <summary>Updates the tile layout and requests appropriately sized thumbnails.</summary>
+    internal void SetTileSize(int size, int spacing)
+    {
+        size = Math.Clamp(size, 76, 244);
+        spacing = Math.Clamp(spacing, 0, 24);
+        bool changed = cache.SetTileImageSize(size - 12);
+        Preview.SetTileCellWidth(size + 2.0 * spacing);
+        if (changed && tileView) Preview.RefreshIcons();
+    }
+
     /// <summary>Asks mounted rows to load fresh icons, for example after showing hidden items.</summary>
     public void RefreshIcons() => Preview.RefreshIcons();
 
@@ -258,12 +331,29 @@ internal sealed class ExplorerTab : IDisposable
             List<FileEntry> entries = await listing.ListAsync(path, new DirectoryQuery { ShowHidden = true, SkipSort = true }, cancellation.Token);
             if (cancellation.IsCancellationRequested || closing) return;
             bool changedLocation = !string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase);
+            if (changedLocation)
+            {
+                locationVersion++;
+                deletionCacheVersion++;
+                deletedEntries.Clear();
+            }
+            else
+            {
+                // A new item at the same path must stay live, not become a stale placeholder.
+                foreach ((string deletedPath, DeletedEntry deleted) in deletedEntries.ToArray())
+                {
+                    if (File.Exists(deletedPath) || Directory.Exists(deletedPath))
+                    {
+                        deletedEntries.Remove(deletedPath);
+                        continue;
+                    }
+                    if (string.Equals(Path.GetDirectoryName(deletedPath), path, StringComparison.OrdinalIgnoreCase) &&
+                        !entries.Any(item => string.Equals(item.FullPath, deletedPath, StringComparison.OrdinalIgnoreCase)))
+                        entries.Add(deleted.Entry);
+                }
+            }
             allEntries = entries;
-            sourceVersion++;
-            sortedBase = null;
-            previousFiltered = null;
-            previousBase = null;
-            previousFilter = string.Empty;
+            InvalidateSource();
             CurrentPath = path;
             Preview.BackgroundPath = path;
             if (kind == NavigationKind.New && (historyIndex < 0 || !string.Equals(history[historyIndex], path, StringComparison.OrdinalIgnoreCase)))
@@ -330,6 +420,14 @@ internal sealed class ExplorerTab : IDisposable
             {
                 List<FileEntry> matches = await Task.Run(() => indexSnapshot!.Search(currentPath!, filter, hidden, token), token);
                 if (IsStale(version, source, currentPath, token)) return;
+                foreach (DeletedEntry deleted in deletedEntries.Values)
+                {
+                    FileEntry entry = deleted.Entry;
+                    if (entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                        (hidden || (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0 && !entry.Name.StartsWith('.')) &&
+                        !matches.Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)))
+                        matches.Add(entry);
+                }
                 result = await SortSearchResultsAsync(matches, column, sortDescending, lookup, version, token);
                 if (IsStale(version, source, currentPath, token)) return;
             }
@@ -392,7 +490,8 @@ internal sealed class ExplorerTab : IDisposable
             contentGeneration++;
             int generation = contentGeneration;
             Func<string, long?>? folderSize = lookup.HasSnapshots ? lookup.GetTotalSize : null;
-            visibleEntries = new PreviewEntryList(result, cache, folderSize, isRecentFolder, generation);
+            visibleEntries = new PreviewEntryList(result, cache, folderSize, isRecentFolder, generation,
+                path => deletedEntries.ContainsKey(path));
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
             Preview.ApplySortIndicator(column, sortDescending);
@@ -579,5 +678,6 @@ internal sealed class ExplorerTab : IDisposable
         viewCancellation?.Dispose();
     }
 
+    private sealed record DeletedEntry(FileEntry Entry, RecycleFileOperations.Token? Token);
     private enum NavigationKind { New, History, Refresh }
 }

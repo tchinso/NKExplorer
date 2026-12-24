@@ -74,6 +74,34 @@ internal static class NativeShell
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool EndMenu();
 
+    [DllImport("user32.dll", EntryPoint = "AppendMenuW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr command, string text);
+
+    [DllImport("shell32.dll", EntryPoint = "ShellExecuteExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool ShellExecuteEx(ref ShellExecuteInfo info);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct ShellExecuteInfo
+    {
+        internal uint Size;
+        internal uint Mask;
+        internal IntPtr Window;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string? Verb;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string? File;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string? Parameters;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string? Directory;
+        internal int Show;
+        internal IntPtr Instance;
+        internal IntPtr IdList;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string? Class;
+        internal IntPtr ClassKey;
+        internal uint HotKey;
+        internal IntPtr Icon;
+        internal IntPtr Process;
+    }
+
     [DllImport("user32.dll", EntryPoint = "GetMenuItemInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetMenuItemInfo(

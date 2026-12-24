@@ -143,9 +143,17 @@
 
     <!-- 4. Status bar -->
     <Border x:Name="StatusBorder" Grid.Row="3" Classes="status" Height="{DynamicResource StatusBarHeight}" Background="{DynamicResource StatusBackgroundBrush}">
-      <Grid ColumnDefinitions="*,Auto">
+      <Grid ColumnDefinitions="*,Auto,Auto">
         <TextBlock x:Name="StatusText" Grid.Column="0" Classes="status" />
         <TextBlock x:Name="SortStatusText" Grid.Column="1" Classes="status" />
+        <StackPanel x:Name="TileSizeControls" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,2,0">
+          <Button x:Name="TileSmallerButton" Classes="icon" Width="22" Height="22" Click="OnTileSmaller" ToolTip.Tip="타일 크기 줄이기" AutomationProperties.Name="타일 크기 줄이기">
+            <Path Width="12" Height="12" Data="M2 6h8" />
+          </Button>
+          <Button x:Name="TileLargerButton" Classes="icon" Width="22" Height="22" Click="OnTileLarger" ToolTip.Tip="타일 크기 늘리기" AutomationProperties.Name="타일 크기 늘리기">
+            <Path Width="12" Height="12" Data="M2 6h8M6 2v8" />
+          </Button>
+        </StackPanel>
       </Grid>
     </Border>
   </Grid>

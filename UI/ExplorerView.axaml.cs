@@ -543,7 +543,7 @@ public sealed partial class ExplorerView : UserControl
         dragStart = null;
         lastPress = null;
         CancelPendingOpen();
-        IReadOnlyList<EntryPreview> selected = SelectedPreviews;
+        IReadOnlyList<EntryPreview> selected = SelectedPreviews.Where(item => !item.IsDeleted).ToArray();
         if (selected.Count == 0) return;
         e.Handled = true;
         DragRequested?.Invoke(this, new ExplorerDragRequest(start, selected.Select(item => item.Entry.FullPath).ToArray()));
@@ -755,7 +755,7 @@ public sealed partial class ExplorerView : UserControl
     private string? DropTarget(DragEventArgs e)
     {
         EntryPreview? preview = PreviewAt(e.Source as Visual);
-        if (preview is { Entry.IsDirectory: true }) return preview.Entry.FullPath;
+        if (preview is { Entry.IsDirectory: true, IsDeleted: false }) return preview.Entry.FullPath;
         return BackgroundPath;
     }
 

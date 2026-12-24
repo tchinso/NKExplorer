@@ -5,11 +5,15 @@ using System.Runtime.InteropServices;
 
 namespace NKExplorer.Shell;
 
-/// <summary>A short-lived shell menu. All COM access happens on the UI's STA thread.</summary>
+/// <summary>A short-lived shell menu. All COM access happens on its shell STA thread.</summary>
 internal sealed class ShellMenuSession : IDisposable
 {
+    internal const uint AppPasteCommand = 0x8000;
     private readonly IntPtr owner;
     private readonly Point point;
+    private readonly List<IntPtr> ownedPidls = [];
+    private NativeShell.IShellFolder? ownedFolder;
+    private string[]? selection;
     private NativeShell.IContextMenu? contextMenu;
     private IntPtr nativeMenu;
 
@@ -30,7 +34,7 @@ internal sealed class ShellMenuSession : IDisposable
             throw new ArgumentException("같은 폴더에 있는 항목만 함께 선택할 수 있습니다.", nameof(paths));
 
         var session = new ShellMenuSession(owner, point);
-        var absolutePidls = new List<IntPtr>(paths.Length);
+        session.selection = (string[])paths.Clone();
         NativeShell.IShellFolder? parent = null;
         IntPtr contextPointer = IntPtr.Zero;
         try
@@ -39,15 +43,17 @@ internal sealed class ShellMenuSession : IDisposable
             {
                 int hr = NativeShell.SHParseDisplayName(path, IntPtr.Zero, out IntPtr pidl, 0, out _);
                 Marshal.ThrowExceptionForHR(hr);
-                absolutePidls.Add(pidl);
+                session.ownedPidls.Add(pidl);
             }
 
             Marshal.ThrowExceptionForHR(NativeShell.SHBindToParent(
-                absolutePidls[0], NativeShell.ShellFolderId, out parent, out _));
+                session.ownedPidls[0], NativeShell.ShellFolderId, out parent, out _));
 
-            IntPtr[] childPidls = absolutePidls.Select(NativeShell.ILFindLastID).ToArray();
+            IntPtr[] childPidls = session.ownedPidls.Select(NativeShell.ILFindLastID).ToArray();
             Marshal.ThrowExceptionForHR(parent.GetUIObjectOf(owner, (uint)childPidls.Length,
                 childPidls, NativeShell.ContextMenuId, IntPtr.Zero, out contextPointer));
+            session.ownedFolder = parent;
+            parent = null;
             session.Initialize(contextPointer);
             return session;
         }
@@ -60,7 +66,6 @@ internal sealed class ShellMenuSession : IDisposable
         {
             if (contextPointer != IntPtr.Zero) Marshal.Release(contextPointer);
             if (parent is not null) Marshal.ReleaseComObject(parent);
-            foreach (IntPtr pidl in absolutePidls) Marshal.FreeCoTaskMem(pidl);
         }
     }
 
@@ -74,10 +79,13 @@ internal sealed class ShellMenuSession : IDisposable
         {
             Marshal.ThrowExceptionForHR(NativeShell.SHParseDisplayName(directoryPath,
                 IntPtr.Zero, out pidl, 0, out _));
+            session.ownedPidls.Add(pidl);
             Marshal.ThrowExceptionForHR(NativeShell.SHBindToObject(IntPtr.Zero, pidl,
                 IntPtr.Zero, NativeShell.ShellFolderId, out folder));
             Marshal.ThrowExceptionForHR(folder.CreateViewObject(owner,
                 NativeShell.ContextMenuId, out contextPointer));
+            session.ownedFolder = folder;
+            folder = null;
             session.Initialize(contextPointer);
             return session;
         }
@@ -90,7 +98,6 @@ internal sealed class ShellMenuSession : IDisposable
         {
             if (contextPointer != IntPtr.Zero) Marshal.Release(contextPointer);
             if (folder is not null) Marshal.ReleaseComObject(folder);
-            if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
         }
     }
 
@@ -187,7 +194,7 @@ internal sealed class ShellMenuSession : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private string? GetVerb(uint command)
+    internal string? GetVerb(uint command)
     {
         const int maxCharacters = 1024;
         IntPtr buffer = Marshal.AllocHGlobal(maxCharacters * sizeof(char));
@@ -204,6 +211,24 @@ internal sealed class ShellMenuSession : IDisposable
     internal void Invoke(uint command)
     {
         if (contextMenu is null) return;
+        // ShellExecuteEx resolves the actual file as the properties target.  A
+        // context menu created outside Explorer can otherwise resolve properties
+        // against the desktop instead of the selected filesystem object.
+        if (selection is { Length: 1 } &&
+            string.Equals(GetVerb(command), "properties", StringComparison.OrdinalIgnoreCase))
+        {
+            var properties = new NativeShell.ShellExecuteInfo
+            {
+                Size = (uint)Marshal.SizeOf<NativeShell.ShellExecuteInfo>(),
+                Mask = 0x0000000C | 0x00000100, // INVOKEIDLIST | NOASYNC
+                Window = owner,
+                Verb = "properties",
+                File = selection[0],
+                Show = 1
+            };
+            if (!NativeShell.ShellExecuteEx(ref properties)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return;
+        }
         var info = new NativeShell.InvokeCommandInfo
         {
             Size = (uint)Marshal.SizeOf<NativeShell.InvokeCommandInfo>(),
@@ -218,10 +243,18 @@ internal sealed class ShellMenuSession : IDisposable
     }
 
     /// <summary>Shows the untouched native shell menu until it closes or is cancelled.</summary>
-    internal void ShowOriginal(Point location, CancellationToken cancellationToken)
+    internal void ShowOriginal(Point location, CancellationToken cancellationToken,
+        bool addPaste = false, Func<uint, bool>? handleCommand = null)
     {
         if (contextMenu is null || nativeMenu == IntPtr.Zero) return;
         if (cancellationToken.IsCancellationRequested) return;
+        // A standalone folder-background IContextMenu may not expose paste even
+        // when OLE has a file drop. Keep the native escape hatch useful too.
+        if (addPaste && !ContainsEnabledVerb(ReadEntries(), "verb:paste"))
+        {
+            if (!NativeShell.AppendMenu(nativeMenu, 0, (UIntPtr)AppPasteCommand, "붙여넣기"))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
         // Some shell extensions draw their own menu items or generate them only
         // as native messages arrive. Keep an escape hatch that lets them do so.
         using var window = new ShellMenuMessageWindow(contextMenu);
@@ -249,9 +282,18 @@ internal sealed class ShellMenuSession : IDisposable
 
         // A cancelled or empty choice is an ordinary dismissal, not a command.
         if (window.IsCancelled || cancellationToken.IsCancellationRequested) return;
-        if (selected >= NativeShell.FirstCommand && selected <= NativeShell.LastCommand)
-            Invoke(selected - NativeShell.FirstCommand);
+        if (selected == AppPasteCommand)
+            _ = handleCommand?.Invoke(AppPasteCommand);
+        else if (selected >= NativeShell.FirstCommand && selected <= NativeShell.LastCommand)
+        {
+            uint command = selected - NativeShell.FirstCommand;
+            if (handleCommand?.Invoke(command) != true) Invoke(command);
+        }
     }
+
+    private static bool ContainsEnabledVerb(IEnumerable<ShellMenuEntry> entries, string key) =>
+        entries.Any(entry => (entry.Enabled && string.Equals(entry.Key, key, StringComparison.OrdinalIgnoreCase)) ||
+            ContainsEnabledVerb(entry.Children, key));
 
     public void Dispose()
     {
@@ -265,6 +307,13 @@ internal sealed class ShellMenuSession : IDisposable
             Marshal.ReleaseComObject(contextMenu);
             contextMenu = null;
         }
+        if (ownedFolder is not null)
+        {
+            Marshal.ReleaseComObject(ownedFolder);
+            ownedFolder = null;
+        }
+        foreach (IntPtr pidl in ownedPidls) Marshal.FreeCoTaskMem(pidl);
+        ownedPidls.Clear();
     }
 }
 
