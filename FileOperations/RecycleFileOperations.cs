@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace NKExplorer.FileOperations;
 
@@ -15,7 +16,12 @@ internal static class RecycleFileOperations
     private const int Abort = unchecked((int)0x80004004);
     private static readonly Guid ShellItemId = new("43826D1E-E718-42EE-BC55-A1E261C37BFE");
 
-    internal sealed record Token(byte[] ItemIdList);
+    internal sealed record Token(byte[] ItemIdList, string? RecycledPath = null)
+    {
+        // Some shell items have no filesystem path; keep the existing best-effort
+        // behavior for those instead of incorrectly hiding a valid restore.
+        internal bool IsAvailable => RecycledPath is null || File.Exists(RecycledPath) || Directory.Exists(RecycledPath);
+    }
     internal sealed record DeleteResult(bool Deleted, bool NeedsConfirmation, Token? RecycledItem);
 
     /// <summary>
@@ -127,6 +133,20 @@ internal static class RecycleFileOperations
 
     private static void Check(int result) => Marshal.ThrowExceptionForHR(result);
 
+    /// <summary>Captures a shell item's identity and its physical path when available.</summary>
+    internal static Token? TokenFromPidl(IntPtr pidl)
+    {
+        if (pidl == IntPtr.Zero) return null;
+        int size = checked((int)ILGetSize(pidl));
+        if (size <= 0) return null;
+        var bytes = new byte[size];
+        Marshal.Copy(pidl, bytes, 0, size);
+        var path = new StringBuilder(32768);
+        string? recycledPath = SHGetPathFromIDListEx(pidl, path, (uint)path.Capacity, 0)
+            ? path.ToString() : null;
+        return new Token(bytes, string.IsNullOrWhiteSpace(recycledPath) ? null : recycledPath);
+    }
+
     private sealed class ShellItem : IDisposable
     {
         private ShellItem(IShellItem value) => Value = value;
@@ -187,13 +207,7 @@ internal static class RecycleFileOperations
             if (SHGetIDListFromObject(created, out IntPtr pidl) < 0 || pidl == IntPtr.Zero) return 0;
             try
             {
-                int size = checked((int)ILGetSize(pidl));
-                if (size > 0)
-                {
-                    var bytes = new byte[size];
-                    Marshal.Copy(pidl, bytes, 0, size);
-                    CreatedItem = new Token(bytes);
-                }
+                CreatedItem = TokenFromPidl(pidl);
             }
             finally { Marshal.FreeCoTaskMem(pidl); }
             return 0;
@@ -214,6 +228,9 @@ internal static class RecycleFileOperations
     private static extern int SHGetIDListFromObject(IntPtr item, out IntPtr pidl);
     [DllImport("shell32.dll")]
     private static extern uint ILGetSize(IntPtr pidl);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SHGetPathFromIDListEx(IntPtr pidl, StringBuilder path, uint count, uint flags);
 
     [ComImport, Guid("3AD05575-8857-4850-9277-11B85BDB8E09")]
     private class FileOperationComObject { }

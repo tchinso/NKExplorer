@@ -122,12 +122,13 @@ internal static class ShellContextMenu
                 () =>
                 {
                     DrawingPoint position = CursorScreenPosition();
-                    bool addPaste = appCommands?.Any(command => command.ShellVerb == "paste" && command.IsEnabled) == true;
-                    Invoke(session => session.ShowOriginal(position, cancellationToken, addPaste,
+                    bool? pasteAvailable = appCommands?.FirstOrDefault(command => command.ShellVerb == "paste")?.IsEnabled;
+                    Invoke(session => session.ShowOriginal(position, cancellationToken, pasteAvailable,
                         command => InvokeAppCommand(session, command)));
                 },
                 exception => Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}"),
-                favoriteOrder, favoriteLabels);
+                favoriteOrder, favoriteLabels,
+                appCommands?.FirstOrDefault(command => command.ShellVerb == "paste")?.IsEnabled);
             root.Closed += (_, _) =>
             {
                 closed = true;
@@ -257,12 +258,14 @@ internal static class ShellContextMenu
         private readonly Action<Exception>? saveFailed;
         private readonly IList<string>? favoriteOrder;
         private readonly IDictionary<string, string>? favoriteLabels;
+        private readonly bool? appPasteAvailable;
         private readonly Dictionary<string, List<FavoriteMenuItem>> starredItems = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> currentLabels = new(StringComparer.OrdinalIgnoreCase);
 
         internal ShellMenuBuilder(ISet<string> favorites, Action saveFavorites, Action<uint> invokeCommand,
             Action showOriginal, Action<Exception>? saveFailed = null,
-            IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
+            IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null,
+            bool? appPasteAvailable = null)
         {
             this.favorites = favorites;
             this.saveFavorites = saveFavorites;
@@ -271,6 +274,7 @@ internal static class ShellContextMenu
             this.saveFailed = saveFailed;
             this.favoriteOrder = favoriteOrder;
             this.favoriteLabels = favoriteLabels;
+            this.appPasteAvailable = appPasteAvailable;
         }
 
         internal List<MenuItem> Build(IReadOnlyList<ShellMenuEntry> entries)
@@ -331,6 +335,9 @@ internal static class ShellContextMenu
 
         private MenuItem? CreateItem(ShellMenuEntry entry, bool showFavoriteStars)
         {
+            // A disabled Shell paste entry would otherwise remain in "더 보기"
+            // even when the app's own paste command is hidden.
+            if (entry.IsPaste && (!entry.Enabled || appPasteAvailable == false)) return null;
             currentLabels.TryAdd(entry.Key, entry.Text);
             if (favoriteLabels is not null && favorites.Contains(entry.Key) && !ContextMenuFavorites.IsBuiltIn(entry.Key))
                 favoriteLabels[entry.Key] = entry.Text;
@@ -524,4 +531,9 @@ internal sealed class DispatcherSynchronizationContext : SynchronizationContext
 
 /// <summary>An app-owned command shown at the top of the shell context menu.</summary>
 internal sealed record ShellContextAppCommand(string Header, Action Invoke,
-    bool IsEnabled = true, string? ShellVerb = null, bool Visible = true);
+    bool IsEnabled = true, string? ShellVerb = null, bool Visible = true)
+{
+    /// <summary>Retains the command for shell routing while hiding it when unavailable.</summary>
+    internal static ShellContextAppCommand WhenAvailable(string header, Action invoke, bool available, string? shellVerb = null) =>
+        new(header, invoke, available, shellVerb, available);
+}

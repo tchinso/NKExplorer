@@ -50,5 +50,133 @@ internal static class ShellMenuBehaviorTests
         Check(host.Items.Count == 2 && host.Items[0] is MenuItem { Header: "삭제 취소", IsEnabled: false } &&
             host.Items[1] is Separator && calls == 0,
             "Unavailable or hidden app commands were not presented correctly.");
+
+        // These commands disappear completely, including their separator, when
+        // they cannot run. They are still retained for native shell routing.
+        ShellContextAppCommand[] unavailable =
+        [
+            ShellContextAppCommand.WhenAvailable("붙여넣기", () => calls++, false, "paste"),
+            ShellContextAppCommand.WhenAvailable("삭제 취소", () => calls++, false),
+            ShellContextAppCommand.WhenAvailable("이름 바꾸기 취소", () => calls++, false)
+        ];
+        ShellContextMenu.FillLoading(host.Items, unavailable);
+        Check(host.Items.Count == 1 && host.Items[0] is MenuItem { Header: "메뉴 불러오는 중…" } &&
+            unavailable[0] is { ShellVerb: "paste", IsEnabled: false, Visible: false },
+            "Unavailable commands or a dangling separator appeared while loading.");
+        ShellContextMenu.FillLoaded(host.Items, unavailable, [new MenuItem { Header = "Windows 원본 메뉴" }]);
+        Check(host.Items.Count == 1 && host.Items[0] is MenuItem { Header: "Windows 원본 메뉴" },
+            "Unavailable commands or a dangling separator appeared after loading.");
+        ShellContextMenu.FillError(host.Items, unavailable, new InvalidOperationException(), _ => { });
+        Check(host.Items.Count == 1 && host.Items[0] is MenuItem,
+            "Unavailable commands or a dangling separator appeared after a shell error.");
+
+        ShellContextAppCommand[] available =
+        [
+            ShellContextAppCommand.WhenAvailable("붙여넣기", () => calls++, true, "paste"),
+            ShellContextAppCommand.WhenAvailable("삭제 취소", () => calls += 10, true),
+            ShellContextAppCommand.WhenAvailable("이름 바꾸기 취소", () => calls += 100, true)
+        ];
+        ShellContextMenu.FillLoaded(host.Items, available, [new MenuItem { Header = "Windows 원본 메뉴" }]);
+        Check(host.Items.Count == 5 && host.Items[3] is Separator &&
+            host.Items.Take(3).OfType<MenuItem>().All(item => item.IsEnabled),
+            "Available commands did not appear at the top of the menu.");
+        foreach (MenuItem item in host.Items.Take(3).OfType<MenuItem>())
+            item.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+        Check(calls == 111, "An available paste or undo command did not invoke its action.");
+
+        var noPasteBuilder = new ShellContextMenu.ShellMenuBuilder(new HashSet<string>(), () => { }, _ => { }, () => { },
+            appPasteAvailable: false);
+        List<MenuItem> noPaste = noPasteBuilder.Build([
+            Leaf("verb:open", "열기", 1), ShellMenuEntry.Separator,
+            Leaf("verb:paste", "붙여넣기", 2), Leaf("label:/붙여넣기", "붙여넣기", 3),
+            Leaf("verb:print", "인쇄", 4),
+            new ShellMenuEntry("label:/edit", "편집", null, true, false,
+                [Leaf("label:label:/edit/paste", "붙여넣기", 5), Leaf("verb:copy", "복사", 6)])]);
+        MenuItem filteredMore = noPaste.Single(item => item.Header is "더 보기");
+        Check(filteredMore.Items.OfType<MenuItem>().All(item => item.Header is not "붙여넣기") &&
+            filteredMore.Items.OfType<Separator>().Count() == 1,
+            "An unavailable native paste command or a dangling separator remained in '더 보기'.");
+        MenuItem editSubmenu = filteredMore.Items.OfType<MenuItem>().Single(item => item.Header is "편집");
+        Check(editSubmenu.Items.Count == 1 && editSubmenu.Items[0] is MenuItem { Header: "복사" },
+            "An unavailable nested paste without a shell verb remained in '더 보기'.");
+
+        var pasteBuilder = new ShellContextMenu.ShellMenuBuilder(new HashSet<string>(), () => { }, _ => { }, () => { },
+            appPasteAvailable: true);
+        List<MenuItem> pasteItems = pasteBuilder.Build([
+            new ShellMenuEntry("verb:paste", "붙여넣기", 1, false, false, []),
+            Leaf("verb:paste", "붙여넣기", 2)]);
+        MenuItem availableMore = pasteItems.Single(item => item.Header is "더 보기");
+        Check(availableMore.Items.OfType<MenuItem>().Count(item => item.Header is "붙여넣기") == 1,
+            "The shell menu did not distinguish available and unavailable paste entries.");
+
+        CheckNativePasteVisibility();
+    }
+
+    private static void CheckNativePasteVisibility()
+    {
+        static uint IdAt(IntPtr menu, uint position)
+        {
+            var info = new NativeShell.MenuItemInfo
+            {
+                Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeShell.MenuItemInfo>(),
+                Mask = NativeShell.MenuItemId
+            };
+            Check(NativeShell.GetMenuItemInfo(menu, position, true, ref info), "Could not inspect the native menu.");
+            return info.Id;
+        }
+
+        foreach ((bool? available, bool shellEnabled, uint? expected) in new (bool?, bool, uint?)[]
+        {
+            (false, true, null),
+            (false, false, null),
+            (true, false, ShellMenuSession.AppPasteCommand),
+            (true, true, NativeShell.FirstCommand + 1),
+            (null, false, null),
+            (null, true, NativeShell.FirstCommand + 1)
+        })
+        {
+            IntPtr menu = NativeShell.CreatePopupMenu();
+            Check(menu != IntPtr.Zero, "Could not create a native test menu.");
+            try
+            {
+                Check(NativeShell.AppendMenu(menu, shellEnabled ? 0u : 1u,
+                    (UIntPtr)(NativeShell.FirstCommand + 1), "붙여넣기"), "Could not add native paste.");
+                ShellMenuSession.PrepareOriginalPasteMenu(menu,
+                    [new ShellMenuEntry("verb:paste", "붙여넣기", 1, shellEnabled, false, [])], available);
+                int count = NativeShell.GetMenuItemCount(menu);
+                Check(expected is null ? count == 0 : count == 1 && IdAt(menu, 0) == expected.Value,
+                    "The native menu showed the wrong paste availability or action.");
+            }
+            finally { NativeShell.DestroyMenu(menu); }
+        }
+
+        foreach ((bool available, bool shellEnabled) in new[] { (false, true), (false, false), (true, true), (true, false) })
+        {
+            IntPtr menu = NativeShell.CreatePopupMenu();
+            IntPtr submenu = NativeShell.CreatePopupMenu();
+            Check(menu != IntPtr.Zero && submenu != IntPtr.Zero, "Could not create nested native test menus.");
+            bool attached = false;
+            try
+            {
+                Check(NativeShell.AppendMenu(submenu, shellEnabled ? 0u : 1u,
+                    (UIntPtr)(NativeShell.FirstCommand + 1), "붙여넣기"), "Could not add nested native paste.");
+                attached = NativeShell.AppendMenu(menu, 0x10, (UIntPtr)(nuint)submenu, "편집");
+                Check(attached, "Could not attach the native submenu.");
+                var nested = new ShellMenuEntry("label:/edit", "편집", null, true, false,
+                    [new ShellMenuEntry("label:label:/edit/paste", "붙여넣기", 1, shellEnabled, false, [])]);
+                ShellMenuSession.PrepareOriginalPasteMenu(menu, [nested], available);
+                Check(NativeShell.GetMenuItemCount(submenu) == (available && shellEnabled ? 1 : 0),
+                    "The native submenu showed an unavailable paste entry.");
+                int expectedRootCount = available && !shellEnabled ? 2 : 1;
+                Check(NativeShell.GetMenuItemCount(menu) == expectedRootCount &&
+                    (expectedRootCount == 1 || IdAt(menu, 1) == ShellMenuSession.AppPasteCommand),
+                    "The original menu lost or duplicated the available app paste action.");
+            }
+            finally
+            {
+                NativeShell.DestroyMenu(menu);
+                if (!attached) NativeShell.DestroyMenu(submenu);
+            }
+        }
     }
 }

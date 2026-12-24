@@ -242,19 +242,13 @@ internal sealed class ShellMenuSession : IDisposable
         Marshal.ThrowExceptionForHR(contextMenu.InvokeCommand(ref info));
     }
 
-    /// <summary>Shows the untouched native shell menu until it closes or is cancelled.</summary>
+    /// <summary>Shows the native shell menu until it closes or is cancelled.</summary>
     internal void ShowOriginal(Point location, CancellationToken cancellationToken,
-        bool addPaste = false, Func<uint, bool>? handleCommand = null)
+        bool? appPasteAvailable = null, Func<uint, bool>? handleCommand = null)
     {
         if (contextMenu is null || nativeMenu == IntPtr.Zero) return;
         if (cancellationToken.IsCancellationRequested) return;
-        // A standalone folder-background IContextMenu may not expose paste even
-        // when OLE has a file drop. Keep the native escape hatch useful too.
-        if (addPaste && !ContainsEnabledVerb(ReadEntries(), "verb:paste"))
-        {
-            if (!NativeShell.AppendMenu(nativeMenu, 0, (UIntPtr)AppPasteCommand, "붙여넣기"))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
+        PrepareOriginalPasteMenu(nativeMenu, ReadEntries(), appPasteAvailable);
         // Some shell extensions draw their own menu items or generate them only
         // as native messages arrive. Keep an escape hatch that lets them do so.
         using var window = new ShellMenuMessageWindow(contextMenu);
@@ -291,9 +285,29 @@ internal sealed class ShellMenuSession : IDisposable
         }
     }
 
-    private static bool ContainsEnabledVerb(IEnumerable<ShellMenuEntry> entries, string key) =>
-        entries.Any(entry => (entry.Enabled && string.Equals(entry.Key, key, StringComparison.OrdinalIgnoreCase)) ||
-            ContainsEnabledVerb(entry.Children, key));
+    /// <summary>Hides unavailable native paste items and adds the app action when needed.</summary>
+    internal static void PrepareOriginalPasteMenu(IntPtr menu, IEnumerable<ShellMenuEntry> entries, bool? appPasteAvailable)
+    {
+        List<ShellMenuEntry> pasteEntries = Enumerate(entries).Where(entry => entry.IsPaste).ToList();
+        foreach (ShellMenuEntry entry in pasteEntries)
+        {
+            if (entry.Command is uint command && (!entry.Enabled || appPasteAvailable == false))
+                _ = NativeShell.RemoveMenu(menu, command + NativeShell.FirstCommand, 0);
+        }
+        bool hasEnabledPaste = appPasteAvailable != false && pasteEntries.Any(entry => entry.Enabled);
+        if (appPasteAvailable == true && !hasEnabledPaste &&
+            !NativeShell.AppendMenu(menu, 0, (UIntPtr)AppPasteCommand, "붙여넣기"))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    private static IEnumerable<ShellMenuEntry> Enumerate(IEnumerable<ShellMenuEntry> entries)
+    {
+        foreach (ShellMenuEntry entry in entries)
+        {
+            yield return entry;
+            foreach (ShellMenuEntry child in Enumerate(entry.Children)) yield return child;
+        }
+    }
 
     public void Dispose()
     {
@@ -369,6 +383,19 @@ internal sealed record ShellMenuEntry(
     string Key, string Text, uint? Command, bool Enabled, bool Checked,
     IReadOnlyList<ShellMenuEntry> Children, bool IsSeparator = false)
 {
+    internal bool IsPaste
+    {
+        get
+        {
+            if (Key.Equals("verb:paste", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Key.StartsWith("label:", StringComparison.OrdinalIgnoreCase)) return false;
+            int separator = Key.LastIndexOf('/');
+            if (separator < 0) return false;
+            string label = Key[(separator + 1)..].Trim();
+            return label.Equals("paste", StringComparison.OrdinalIgnoreCase) ||
+                label.Equals("붙여넣기", StringComparison.OrdinalIgnoreCase);
+        }
+    }
     internal static readonly ShellMenuEntry Separator = new("", "", null, false, false,
         Array.Empty<ShellMenuEntry>(), true);
 }

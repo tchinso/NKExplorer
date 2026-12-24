@@ -13,7 +13,8 @@
         <ScrollViewer>
           <StackPanel Margin="10,10,10,6" Spacing="12">
             <CheckBox x:Name="AlwaysAdminBox" Content="항상 관리자 권한으로 실행" />
-            <CheckBox x:Name="LongPathsBox" Content="긴 경로(260자 이상) 지원" />
+            <CheckBox x:Name="LongPathsBox" Content="긴 경로(260자 이상) 지원"
+                      ToolTip.Tip="확인 시 모든 사용자에게 적용되는 Windows 설정을 켭니다. 관리자 승인이 필요할 수 있으며, 해제해도 Windows 설정은 유지됩니다." />
             <CheckBox x:Name="SingleClickBox" Content="한 번 클릭으로 열기 (이 경우 더블 클릭은 이름 바꾸기)" />
             <CheckBox x:Name="BackgroundUpBox" Content="배경을 두 번 클릭하면 상위 폴더로 이동" />
             <CheckBox x:Name="HiddenBox" Content="숨김 항목 표시" />

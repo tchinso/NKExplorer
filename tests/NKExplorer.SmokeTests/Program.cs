@@ -51,6 +51,7 @@ internal static class Program
                 ("Preference model and recent history persistence", PreferencesTests.TestPreferencesAndHistory),
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
+                ("Windows long-path registry preference", LongPathRegistryTests.RunAsync),
                 ("Administrator elevation decision", AdministratorLaunchTests.TestElevationDecision),
                 ("Retired admin commands, settings and menu", AdministratorLaunchTests.TestRetiredCommandsAndSettingsMenu),
                 ("Listing sort boundaries, pooling and index search", ListingPerformanceTests.TestSortingAndIndexBoundaries),

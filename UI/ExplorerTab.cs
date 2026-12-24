@@ -116,20 +116,27 @@ internal sealed class ExplorerTab : IDisposable
     public IReadOnlyList<FileEntry> SelectedLiveEntries() =>
         Preview.SelectedPreviews.Where(preview => !preview.IsDeleted).Select(preview => preview.Entry).ToArray();
 
-    public bool CanUndoDeleteSelection => Preview.SelectedPreviews.Any(preview =>
-        preview.IsDeleted && deletedEntries.TryGetValue(preview.FullPath, out DeletedEntry? deleted) && deleted.Token is not null);
-    public bool CanUndoRenameSelection => Preview.SelectedPreviews.Any(preview =>
-        !preview.IsDeleted && previousNames.ContainsKey(preview.FullPath));
+    public bool CanUndoDeleteSelection => Preview.SelectedPreviews.Any(CanUndoDelete);
+    public bool CanUndoRenameSelection => Preview.SelectedPreviews.Any(CanUndoRename);
 
     internal IReadOnlyList<(FileEntry Entry, RecycleFileOperations.Token Token)> SelectedDeletedEntries() =>
-        Preview.SelectedPreviews.Where(preview => preview.IsDeleted)
-            .Select(preview => deletedEntries.GetValueOrDefault(preview.FullPath))
-            .Where(deleted => deleted?.Token is not null)
-            .Select(deleted => (deleted!.Entry, deleted.Token!)).ToArray();
+        Preview.SelectedPreviews.Where(CanUndoDelete)
+            .Select(preview => deletedEntries[preview.FullPath])
+            .Select(deleted => (deleted.Entry, deleted.Token!)).ToArray();
 
     internal IReadOnlyList<(FileEntry Entry, string PreviousPath)> SelectedRenamedEntries() =>
-        Preview.SelectedPreviews.Where(preview => !preview.IsDeleted && previousNames.ContainsKey(preview.FullPath))
+        Preview.SelectedPreviews.Where(CanUndoRename)
             .Select(preview => (preview.Entry, previousNames[preview.FullPath])).ToArray();
+
+    private bool CanUndoDelete(EntryPreview preview) => preview.IsDeleted &&
+        deletedEntries.TryGetValue(preview.FullPath, out DeletedEntry? deleted) && deleted.Token is { IsAvailable: true } &&
+        !PathExists(preview.FullPath);
+
+    private bool CanUndoRename(EntryPreview preview) => !preview.IsDeleted &&
+        previousNames.TryGetValue(preview.FullPath, out string? previousPath) && PathExists(preview.FullPath) &&
+        (string.Equals(preview.FullPath, previousPath, StringComparison.OrdinalIgnoreCase) || !PathExists(previousPath));
+
+    private static bool PathExists(string path) => File.Exists(path) || Directory.Exists(path);
 
     internal void RememberRename(string oldPath, string newPath) => previousNames[newPath] = oldPath;
     internal void ForgetRename(string currentPath) => previousNames.Remove(currentPath);

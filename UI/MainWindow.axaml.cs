@@ -743,7 +743,7 @@ public sealed partial class MainWindow : Window
             bool canPaste;
             try { canPaste = WindowsClipboard.TryReadFileDrop(out _, out _); }
             catch (ExternalException) { canPaste = false; }
-            appCommands.Add(new ShellContextAppCommand("붙여넣기",
+            appCommands.Add(ShellContextAppCommand.WhenAvailable("붙여넣기",
                 () => _ = RunForContextTabAsync(tab, PasteAsync), canPaste, "paste"));
         }
         else
@@ -751,9 +751,9 @@ public sealed partial class MainWindow : Window
             appCommands.Add(new ShellContextAppCommand("이름 변경",
                 () => _ = RunForContextTabAsync(tab, RenameAsync),
                 selectedEntries.Count == 1 && tab.SelectedEntries().Count == 1, "rename"));
-            appCommands.Add(new ShellContextAppCommand("삭제 취소",
+            appCommands.Add(ShellContextAppCommand.WhenAvailable("삭제 취소",
                 () => _ = UndoDeleteAsync(tab), tab.CanUndoDeleteSelection));
-            appCommands.Add(new ShellContextAppCommand("이름 바꾸기 취소",
+            appCommands.Add(ShellContextAppCommand.WhenAvailable("이름 바꾸기 취소",
                 () => _ = UndoRenameAsync(tab), tab.CanUndoRenameSelection));
             // Route the shell's delete verb through the app so its temporary
             // deleted-row cache and undo remain available for every entry point.
@@ -1170,6 +1170,8 @@ public sealed partial class MainWindow : Window
         var dialog = new SettingsWindow(settings);
         UserSettings? result = await dialog.ShowDialog<UserSettings?>(this);
         if (result is null) return;
+        LongPathEnableResult longPaths = await WindowsLongPaths.ApplyPreferenceAsync(result);
+        if (closing) return;
         bool savedRecentBefore = settings.SaveRecentOnExit;
         CopyEditableSettings(result, settings);
         await ApplySettingsAsync();
@@ -1182,6 +1184,10 @@ public sealed partial class MainWindow : Window
             { ShowError("최근 기록을 지울 수 없습니다.", exception); }
         }
         SaveSettings();
+        if (!longPaths.Succeeded)
+            Dialogs.Warn(this, "긴 경로 지원", $"{longPaths.Message}\n\n긴 경로 지원은 꺼졌으며 다른 설정은 적용되었습니다.");
+        else if (longPaths.Outcome == LongPathEnableOutcome.Enabled)
+            Dialogs.Info(this, "긴 경로 지원", "Windows 긴 경로 설정을 켰습니다. 적용하려면 NKExplorer를 다시 시작해 주세요. 다른 실행 중인 앱에는 Windows 재시작이 필요할 수 있습니다.");
     }
 
     private static void CopyEditableSettings(UserSettings from, UserSettings to)

@@ -78,6 +78,10 @@ internal static class NativeShell
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr command, string text);
 
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool RemoveMenu(IntPtr menu, uint item, uint flags);
+
     [DllImport("shell32.dll", EntryPoint = "ShellExecuteExW", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool ShellExecuteEx(ref ShellExecuteInfo info);
