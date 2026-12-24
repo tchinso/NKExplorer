@@ -59,15 +59,48 @@ public sealed class UserSettings
 
     public string? StatusBackground { get; set; }
 
+    public string? RecentFolderBackground { get; set; }
+
     public List<TabLayoutSettings> TabLayouts { get; set; } = [];
 }
 
 /// <summary>One tab's split panes, stored so a session restores every pane.</summary>
 public sealed class TabLayoutSettings
 {
+    public const int MaxPanes = 3;
+
     public List<string> Paths { get; set; } = [];
 
     public int ActivePaneIndex { get; set; }
+
+    /// <summary>
+    /// Removes blank paths, limits the layout to three vertical panes and keeps
+    /// the active pane (mapping a former fourth pane to the last remaining slot).
+    /// Duplicate paths are intentional independent views and are preserved.
+    /// </summary>
+    public static TabLayoutSettings? Normalize(TabLayoutSettings? layout)
+    {
+        if (layout is null) return null;
+        var saved = layout.Paths ?? [];
+        int savedPane = Math.Clamp(layout.ActivePaneIndex, 0, Math.Max(0, saved.Count - 1));
+        int mappedPane = saved.Take(savedPane + 1).Count(path => !string.IsNullOrWhiteSpace(path)) - 1;
+        var paths = saved.Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
+        if (paths.Count == 0) return null;
+        if (paths.Count > MaxPanes)
+        {
+            if (mappedPane >= MaxPanes)
+            {
+                paths = [paths[0], paths[1], paths[mappedPane]];
+                mappedPane = MaxPanes - 1;
+            }
+            else paths = paths.Take(MaxPanes).ToList();
+        }
+        return new TabLayoutSettings
+        {
+            Paths = paths,
+            ActivePaneIndex = Math.Clamp(mappedPane, 0, paths.Count - 1)
+        };
+    }
 }
 
 /// <summary>Window position in screen coordinates and maximized state.</summary>

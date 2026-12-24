@@ -23,12 +23,13 @@ public partial class SettingsWindow : Window
     internal SettingsWindow(UserSettings settings, IAdministratorShortcutService? shortcutService = null)
     {
         source = settings;
-        this.shortcutService = shortcutService ?? new DesktopAdministratorShortcut();
+        this.shortcutService = shortcutService ?? DesktopAdministratorShortcut.CreateDefault();
         InitializeComponent();
         PopulateFonts();
         BuildColorRows();
         LoadFields(settings);
-        UpdateShortcutStatus();
+        SetShortcutButtonsEnabled(false);
+        Opened += async (_, _) => await RefreshShortcutStatusAsync();
     }
 
     /// <summary>The confirmed preferences, or null when the dialog was cancelled.</summary>
@@ -59,6 +60,7 @@ public partial class SettingsWindow : Window
         ExplorerBackground = ReadColor("ExplorerBackground"),
         NavigationBackground = ReadColor("NavigationBackground"),
         StatusBackground = ReadColor("StatusBackground")
+        , RecentFolderBackground = ReadColor("RecentFolderBackground")
     };
 
     private void LoadFields(UserSettings s)
@@ -111,6 +113,7 @@ public partial class SettingsWindow : Window
         AddColorRow("ExplorerBackground", "탐색기 목록");
         AddColorRow("NavigationBackground", "탐색ㆍ주소 표시줄");
         AddColorRow("StatusBackground", "상태 표시줄");
+        AddColorRow("RecentFolderBackground", "최근 폴더 강조");
     }
 
     private void AddColorRow(string key, string label)
@@ -162,6 +165,7 @@ public partial class SettingsWindow : Window
         "ExplorerBackground" => s.ExplorerBackground,
         "NavigationBackground" => s.NavigationBackground,
         "StatusBackground" => s.StatusBackground,
+        "RecentFolderBackground" => s.RecentFolderBackground,
         _ => null
     };
 
@@ -180,34 +184,58 @@ public partial class SettingsWindow : Window
     private async void OnCreateShortcut(object? sender, RoutedEventArgs e)
     {
         if (shortcutBusy) return;
-        shortcutBusy = true;
-        SetShortcutButtonsEnabled(false);
-        try
-        {
-            AdministratorShortcutResult result = await Task.Run(shortcutService.Create);
-            UpdateShortcutStatus(result.Message);
-        }
-        finally
-        {
-            shortcutBusy = false;
-            SetShortcutButtonsEnabled(true);
-        }
+        await RunShortcutActionAsync(shortcutService.Create);
     }
 
     private async void OnRemoveShortcut(object? sender, RoutedEventArgs e)
     {
         if (shortcutBusy) return;
+        await RunShortcutActionAsync(shortcutService.Remove);
+    }
+
+    private async Task RunShortcutActionAsync(Func<AdministratorShortcutResult> action)
+    {
+        shortcutBusy = true;
+        SetShortcutButtonsEnabled(false);
+        string? message;
+        try
+        {
+            AdministratorShortcutResult result = await Task.Run(action);
+            message = result.Message;
+        }
+        catch (Exception exception)
+        {
+            message = "바로가기 작업을 완료하지 못했습니다: " + exception.Message;
+        }
+        shortcutBusy = false;
+        await RefreshShortcutStatusAsync(message);
+    }
+
+    /// <summary>Queries the task and shortcut state off the UI thread and enables only valid actions.</summary>
+    private async Task RefreshShortcutStatusAsync(string? message = null)
+    {
+        if (shortcutBusy)
+        {
+            if (!string.IsNullOrEmpty(message)) ShortcutStatusText.Text = message;
+            return;
+        }
         shortcutBusy = true;
         SetShortcutButtonsEnabled(false);
         try
         {
-            AdministratorShortcutResult result = await Task.Run(shortcutService.Remove);
-            UpdateShortcutStatus(result.Message);
+            if (!string.IsNullOrEmpty(message)) ShortcutStatusText.Text = message;
+            AdministratorShortcutStatus status = await Task.Run(shortcutService.GetStatus);
+            if (string.IsNullOrEmpty(message)) ShortcutStatusText.Text = status.Message;
+            CreateShortcutButton.IsEnabled = status.State is AdministratorShortcutState.Missing or AdministratorShortcutState.Outdated;
+            RemoveShortcutButton.IsEnabled = status.State is AdministratorShortcutState.Current or AdministratorShortcutState.Outdated;
+        }
+        catch (Exception exception)
+        {
+            if (string.IsNullOrEmpty(message)) ShortcutStatusText.Text = "바로가기 상태를 확인하지 못했습니다: " + exception.Message;
         }
         finally
         {
             shortcutBusy = false;
-            SetShortcutButtonsEnabled(true);
         }
     }
 
@@ -215,17 +243,6 @@ public partial class SettingsWindow : Window
     {
         CreateShortcutButton.IsEnabled = enabled;
         RemoveShortcutButton.IsEnabled = enabled;
-    }
-
-    private void UpdateShortcutStatus(string? message = null)
-    {
-        if (!string.IsNullOrEmpty(message))
-        {
-            ShortcutStatusText.Text = message;
-            return;
-        }
-        AdministratorShortcutStatus status = shortcutService.GetStatus();
-        ShortcutStatusText.Text = status.Message;
     }
 
     private void OnOk(object? sender, RoutedEventArgs e)

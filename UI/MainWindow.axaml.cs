@@ -425,7 +425,6 @@ public sealed partial class MainWindow : Window
         Split1Button.Classes.Set("selected", count == 1);
         Split2Button.Classes.Set("selected", count == 2);
         Split3Button.Classes.Set("selected", count == 3);
-        Split4Button.Classes.Set("selected", count == 4);
     }
 
     /// <summary>Composes the item count with the state of the session's explicit index.</summary>
@@ -1064,6 +1063,7 @@ public sealed partial class MainWindow : Window
         to.ExplorerBackground = from.ExplorerBackground;
         to.NavigationBackground = from.NavigationBackground;
         to.StatusBackground = from.StatusBackground;
+        to.RecentFolderBackground = from.RecentFolderBackground;
     }
 
     /// <summary>Reapplies appearance, spacing, cache and click preferences to every open view.</summary>

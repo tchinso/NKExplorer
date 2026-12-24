@@ -14,11 +14,10 @@
             <CheckBox x:Name="AlwaysAdminBox" Content="항상 관리자 권한으로 실행" />
             <StackPanel Spacing="6">
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="CreateShortcutButton" Content="관리자 권한으로 실행하는 바로가기 만들기" Click="OnCreateShortcut" />
+                <Button x:Name="CreateShortcutButton" Content="관리자 바로가기 만들기" Click="OnCreateShortcut" />
                 <Button x:Name="RemoveShortcutButton" Content="바로가기 제거" Click="OnRemoveShortcut" />
               </StackPanel>
-              <TextBlock x:Name="ShortcutStatusText" TextWrapping="Wrap" Classes="hint" />
-              <TextBlock Text="바로가기는 실행할 때마다 Windows 권한 승인이 필요합니다. 승인 없이 항상 관리자 권한으로 실행하는 작업 스케줄러 방식은 지원하지 않습니다." TextWrapping="Wrap" Classes="hint" />
+              <TextBlock x:Name="ShortcutStatusText" Text="상태 확인 중…" TextWrapping="Wrap" Classes="hint" />
             </StackPanel>
             <CheckBox x:Name="LongPathsBox" Content="긴 경로(260자 이상) 지원" />
             <CheckBox x:Name="SingleClickBox" Content="한 번 클릭으로 열기 (이 경우 더블 클릭은 이름 바꾸기)" />

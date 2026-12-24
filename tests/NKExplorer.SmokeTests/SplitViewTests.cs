@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
@@ -83,14 +84,11 @@ internal static class SplitViewTests
             "A real move did not remove the source or create the destination.");
         Console.WriteLine("  INFO cross-drive physical copy/move was not executed; only the volume policy was checked with virtual paths.");
 
-        // Workspace target/open rules that need no graphics platform.
-        Check(ExplorerWorkspace.SlotOf(2, 0) == (0, 0, 1, 1) && ExplorerWorkspace.SlotOf(2, 1) == (0, 2, 1, 1),
-            "Two-pane layout slots changed.");
-        Check(ExplorerWorkspace.SlotOf(3, 0) == (0, 0, 3, 1) && ExplorerWorkspace.SlotOf(3, 1) == (0, 2, 1, 1) &&
-            ExplorerWorkspace.SlotOf(3, 2) == (2, 2, 1, 1), "Three-pane layout slots changed.");
-        Check(ExplorerWorkspace.SlotOf(4, 0) == (0, 0, 1, 1) && ExplorerWorkspace.SlotOf(4, 1) == (0, 2, 1, 1) &&
-            ExplorerWorkspace.SlotOf(4, 2) == (2, 0, 1, 1) && ExplorerWorkspace.SlotOf(4, 3) == (2, 2, 1, 1),
-            "Four-pane layout slots changed.");
+        // Workspace target/open rules that need no graphics platform: vertical columns only.
+        Check(ExplorerWorkspace.MaxPanes == 3, "The maximum split count should be three.");
+        Check(ExplorerWorkspace.SlotOf(2, 0) == (0, 0, 1, 1) && ExplorerWorkspace.SlotOf(2, 1) == (0, 2, 1, 1) &&
+            ExplorerWorkspace.SlotOf(3, 0) == (0, 0, 1, 1) && ExplorerWorkspace.SlotOf(3, 1) == (0, 2, 1, 1) &&
+            ExplorerWorkspace.SlotOf(3, 2) == (0, 4, 1, 1), "Vertical layout slots changed.");
     }
 
     internal static async Task RunSplitViewUiTests(string sandbox)
@@ -105,7 +103,7 @@ internal static class SplitViewTests
             return tab;
         }
 
-        // 1 -> 2 -> 3 -> 4 -> 2 -> 1, limits and retained active pane.
+        // 1 -> 2 -> 3, the three-pane cap, vertical columns and retained active pane.
         var workspace = new ExplorerWorkspace(Factory);
         var discarded = new List<ExplorerTab>();
         workspace.PaneDiscarded += pane => discarded.Add(pane);
@@ -115,44 +113,39 @@ internal static class SplitViewTests
         Check(workspace.Panes.Count == 2 && workspace.Panes[1].PendingPath == @"C:\stage\one",
             "Growing to two panes did not create an independent view of the active path.");
         workspace.SetSplitCount(3);
+        Check(workspace.Panes.Count == 3 && workspace.Panes.All(pane => pane.PendingPath == @"C:\stage\one"),
+            "Growing to three panes lost the split path or count.");
         workspace.SetSplitCount(4);
-        Check(workspace.Panes.Count == 4 && workspace.Panes.All(pane => pane.PendingPath == @"C:\stage\one"),
-            "Growing to four panes lost the split path or count.");
         workspace.SetSplitCount(99);
-        Check(workspace.Panes.Count == 4, "The split count exceeded four.");
-        ExplorerTab p0 = workspace.Panes[0], p1 = workspace.Panes[1], p2 = workspace.Panes[2], p3 = workspace.Panes[3];
+        Check(workspace.Panes.Count == 3, "The split count exceeded three.");
+        ExplorerTab p0 = workspace.Panes[0], p1 = workspace.Panes[1], p2 = workspace.Panes[2];
         Check(ReferenceEquals(workspace.TargetForOpen(true, p0), p0) &&
-            ReferenceEquals(workspace.TargetForOpen(false, p0), p1) &&
+            ReferenceEquals(workspace.TargetForOpen(false, p0), p2) &&
             ReferenceEquals(workspace.TargetForOpen(true, p1), p0) &&
-            ReferenceEquals(workspace.TargetForOpen(false, p1), p1) &&
-            ReferenceEquals(workspace.TargetForOpen(true, p2), p2) &&
-            ReferenceEquals(workspace.TargetForOpen(false, p2), p3) &&
-            ReferenceEquals(workspace.TargetForOpen(true, p3), p2) &&
-            ReferenceEquals(workspace.TargetForOpen(false, p3), p3),
-            "Four-pane left/right targets did not use the same row and column.");
+            ReferenceEquals(workspace.TargetForOpen(false, p1), p2) &&
+            ReferenceEquals(workspace.TargetForOpen(true, p2), p0) &&
+            ReferenceEquals(workspace.TargetForOpen(false, p2), p2),
+            "Vertical split left/right targets must be the leftmost and rightmost columns.");
 
         workspace.Select(2);
         workspace.SetSplitCount(2);
         Check(workspace.Panes.SequenceEqual([p0, p2]) && workspace.ActivePaneIndex == 1 && workspace.ActivePane == p2,
             "Shrinking to two panes did not keep the active pane and the first position.");
-        Check(p1.IsDisposed && p3.IsDisposed && discarded.Count == 2, "Discarded panes were not disposed.");
+        Check(p1.IsDisposed && discarded.Count == 1, "Discarded panes were not disposed.");
         workspace.SetSplitCount(0);
         Check(workspace.Panes.Count == 1 && workspace.ActivePane == p2, "Shrinking to one pane lost the active pane.");
 
-        // Three-pane target rules use the last active right pane, defaulting to top-right.
-        var three = new ExplorerWorkspace(Factory);
-        three.SetSplitCount(3);
-        ExplorerTab t0 = three.Panes[0], t1 = three.Panes[1], t2 = three.Panes[2];
-        Check(ReferenceEquals(three.TargetForOpen(false, t0), t1) && ReferenceEquals(three.TargetForOpen(true, t0), t0),
-            "Three-pane left targets are wrong before a right pane was used.");
-        three.Select(2);
-        Check(ReferenceEquals(three.TargetForOpen(false, t0), t2), "The last active right pane was not reused.");
-        Check(ReferenceEquals(three.TargetForOpen(true, t1), t0) && ReferenceEquals(three.TargetForOpen(false, t1), t1) &&
-            ReferenceEquals(three.TargetForOpen(true, t2), t0) && ReferenceEquals(three.TargetForOpen(false, t2), t2),
-            "Three-pane right-row targets are wrong.");
-        ExplorerTab[] threePanes = three.Panes.ToArray();
-        three.Dispose();
-        Check(threePanes.All(pane => pane.IsDisposed) && !three.Panes.Any() && workspace.Panes.Count == 1,
+        // Removing middle and right panes keeps the active view; dispose releases every pane.
+        var third = new ExplorerWorkspace(Factory);
+        third.SetSplitCount(3);
+        ExplorerTab t0 = third.Panes[0], t1 = third.Panes[1], t2 = third.Panes[2];
+        third.Select(1);
+        third.SetSplitCount(2);
+        Check(third.Panes.SequenceEqual([t0, t1]) && third.ActivePane == t1 && t2.IsDisposed,
+            "Shrinking from three panes did not preserve the active middle pane.");
+        ExplorerTab[] thirdPanes = third.Panes.ToArray();
+        third.Dispose();
+        Check(thirdPanes.All(pane => pane.IsDisposed) && !third.Panes.Any() && workspace.Panes.Count == 1,
             "Disposing a workspace left panes alive.");
 
         // Restore keeps saved order and pending paths without loading anything yet.
@@ -164,6 +157,14 @@ internal static class SplitViewTests
         ExplorerTab[] restoredPanes = restored.Panes.ToArray();
         restored.Dispose();
         Check(restoredPanes.All(pane => pane.IsDisposed), "Disposing a restored workspace left panes alive.");
+
+        // Older saved four-pane layouts keep the first two panes and the active pane.
+        var legacyRestore = new ExplorerWorkspace(Factory);
+        legacyRestore.Restore([@"C:\r\a", @"C:\r\b", @"C:\r\c", @"C:\r\d"], 3);
+        Check(legacyRestore.Panes.Count == 3 && legacyRestore.ActivePaneIndex == 2 &&
+            legacyRestore.Panes.Select(pane => pane.PendingPath).SequenceEqual([@"C:\r\a", @"C:\r\b", @"C:\r\d"]),
+            "Restoring an older four-pane layout did not keep the active fourth pane as rightmost.");
+        legacyRestore.Dispose();
 
         // Shell-menu composition keeps app commands above loading, loaded and error states.
         int invoked = 0;
@@ -249,6 +250,28 @@ internal static class SplitViewTests
             Check(first.Panes[0].CurrentPath == Path.Combine(dirA, "folderChild") && first.Panes[1].CurrentPath == dirC,
                 "Opening in the left view changed the wrong pane.");
 
+            Check(window.FindControl<Button>("Split4Button") is null && window.FindControl<Button>("Split3Button") is not null,
+                "The split selector should offer only single, two and three vertical columns.");
+            await window.SetSplitCountAsync(3);
+            Check(first.Panes.Count == 3, "The window did not split into three vertical columns.");
+            await WaitUntil(() => first.Panes[2].CurrentPath == first.Panes[0].CurrentPath,
+                "The third pane did not load the active path.");
+            Grid? splitGrid = first.Host?.Content as Grid;
+            GridSplitter[] splitters = splitGrid?.Children.OfType<GridSplitter>().ToArray() ?? [];
+            int[] paneColumns = splitGrid?.Children.OfType<Border>()
+                .Where(border => border.Classes.Contains("paneHost"))
+                .Select(border => Grid.GetColumn(border)).ToArray() ?? [];
+            Check(splitGrid is not null && splitGrid.ColumnDefinitions.Count == 5 &&
+                splitGrid.RowDefinitions.Count == 1 && splitters.Length == 2 &&
+                splitters.All(splitter => splitter.ResizeDirection == GridResizeDirection.Columns) &&
+                paneColumns.SequenceEqual([0, 2, 4]),
+                "Three panes were not laid out as one row of vertical columns with two column splitters.");
+            Check(ReferenceEquals(first.TargetForOpen(true, first.Panes[1]), first.Panes[0]) &&
+                ReferenceEquals(first.TargetForOpen(false, first.Panes[1]), first.Panes[2]),
+                "Middle-pane split targets were not the leftmost and rightmost views.");
+            await window.SetSplitCountAsync(2);
+            Check(first.Panes.Count == 2, "Shrinking the three-column view to two did not remove one pane.");
+
             // Independent navigation, history, filter and selection per pane.
             await first.Panes[0].NavigateAsync(dirA);
             await first.Panes[1].NavigateAsync(dirA);
@@ -321,6 +344,36 @@ internal static class SplitViewTests
                 reopenedWorkspace.Panes[0].CurrentPath == dirB && reopenedWorkspace.Panes[1].CurrentPath == dirC,
                 "The split panes did not restore their own folders.");
 
+            // Extend the restored workspace to three columns and verify all three restore.
+            await reopened.SetSplitCountAsync(3);
+            Check(reopenedWorkspace.Panes.Count == 3, "The reopened workspace did not split into three columns.");
+            await WaitUntil(() => reopenedWorkspace.Panes[2].CurrentPath == dirC,
+                "The third pane of the reopened workspace did not load.");
+            await reopenedWorkspace.Panes[2].NavigateAsync(dirD);
+            reopenedWorkspace.Select(2);
+            Dispatcher.UIThread.RunJobs();
+            reopened.Close();
+            Dispatcher.UIThread.RunJobs();
+            windows.Remove(reopened);
+            UserSettings savedThree = store.Load();
+            Check(savedThree.TabLayouts.Count == 1 &&
+                savedThree.TabLayouts[0].Paths.SequenceEqual([dirB, dirC, dirD]) &&
+                savedThree.TabLayouts[0].ActivePaneIndex == 2 && savedThree.OpenTabs.SequenceEqual([dirD]),
+                "The three-pane layout and active rightmost pane were not saved.");
+            MainWindow reopenedThree = new(null, store);
+            windows.Add(reopenedThree);
+            reopenedThree.Show();
+            await WaitUntil(() => reopenedThree.ActiveTab?.CurrentPath == dirD,
+                "The reopened window did not restore the active third pane.");
+            ExplorerWorkspace threeWorkspace = reopenedThree.Workspaces[0];
+            Check(threeWorkspace.Panes.Count == 3 && threeWorkspace.ActivePaneIndex == 2 &&
+                threeWorkspace.Panes[0].CurrentPath == dirB && threeWorkspace.Panes[1].CurrentPath == dirC &&
+                threeWorkspace.Panes[2].CurrentPath == dirD,
+                "The three vertical panes did not restore their own folders.");
+            reopenedThree.Close();
+            Dispatcher.UIThread.RunJobs();
+            windows.Remove(reopenedThree);
+
             // Legacy OpenTabs restores single-view tabs; inactive tabs stay lazily unloaded.
             MainWindow legacy = new(null, new SettingsStore(CreateLegacyStore(sandbox, dirA, dirB)));
             legacy.Show();
@@ -332,10 +385,7 @@ internal static class SplitViewTests
                 "An inactive restored tab was loaded eagerly.");
             legacy.Close();
             Dispatcher.UIThread.RunJobs();
-            reopened.Close();
-            Dispatcher.UIThread.RunJobs();
             windows.Remove(legacy);
-            windows.Remove(reopened);
 
             // One inaccessible pane does not block the other pane from restoring.
             string missing = Path.Combine(sandbox, "missing-split-folder-한글");

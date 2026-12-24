@@ -235,11 +235,11 @@ internal static class ShellContextMenu
 
             var more = new MenuItem { Header = "더 보기" };
             AddEntries(more.Items, entries, showFavoriteStars: true);
-            if (more.Items.Count > 0) more.Items.Add(new Separator());
+            if (more.Items.Count > 0) result.Add(more);
+            // The original shell menu stays at the very bottom of the root menu.
             var original = new MenuItem { Header = "Windows 원본 메뉴" };
             original.Click += (_, _) => showOriginal();
-            more.Items.Add(original);
-            result.Add(more);
+            result.Add(original);
             return result;
         }
 

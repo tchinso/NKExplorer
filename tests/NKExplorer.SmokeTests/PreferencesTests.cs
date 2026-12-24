@@ -47,6 +47,7 @@ internal static class PreferencesTests
             ExplorerBackground = "#12345",
             NavigationBackground = "#GGGGGG",
             StatusBackground = "#012345",
+            RecentFolderBackground = "#abcdef",
             FavoriteFolders = null!,
             ContextMenuFavoriteIds = null!,
             OpenTabs = null!,
@@ -65,12 +66,33 @@ internal static class PreferencesTests
         Check(clamped.FontFamilyName is null, "A blank font name was not normalized to the system default.");
         Check(clamped.TabBackground == "#ABCDEF" && clamped.SidebarBackground is null &&
             clamped.ExplorerBackground is null && clamped.NavigationBackground is null &&
-            clamped.StatusBackground == "#012345", "Area color validation did not keep only opaque #RRGGBB values.");
+            clamped.StatusBackground == "#012345" && clamped.RecentFolderBackground == "#ABCDEF",
+            "Color validation did not keep only opaque #RRGGBB values.");
         Check(clamped.FavoriteFolders.Count == 0 && clamped.ContextMenuFavoriteIds.Count == 0 &&
             clamped.OpenTabs.Count == 0, "Null collections were not recovered.");
-        Check(clamped.TabLayouts.Count == 1 && clamped.TabLayouts[0].Paths.SequenceEqual(new[] { "C:\\a", "C:\\b", "C:\\c", "C:\\d" }) &&
+        Check(clamped.TabLayouts.Count == 1 && clamped.TabLayouts[0].Paths.SequenceEqual(new[] { "C:\\a", "C:\\b", "C:\\c" }) &&
             clamped.TabLayouts[0].ActivePaneIndex == 1,
-            "Split layouts were not limited to four paths with a mapped active pane.");
+            "Split layouts were not limited to three paths with a mapped active pane.");
+
+        // An old four-pane layout keeps the active fourth path as the new rightmost pane.
+        store.Save(new UserSettings
+        {
+            TabLayouts =
+            [
+                new TabLayoutSettings { Paths = ["C:\\a", "C:\\b", "C:\\c", "C:\\d"], ActivePaneIndex = 3 }
+            ]
+        });
+        clamped = new SettingsStore(directory).Load();
+        Check(clamped.TabLayouts.Count == 1 &&
+            clamped.TabLayouts[0].Paths.SequenceEqual(new[] { "C:\\a", "C:\\b", "C:\\d" }) &&
+            clamped.TabLayouts[0].ActivePaneIndex == 2,
+            "A four-pane layout with the fourth pane active did not keep the first two and the active pane.");
+        store.Save(new UserSettings { RecentFolderBackground = "blue" });
+        Check(new SettingsStore(directory).Load().RecentFolderBackground is null,
+            "An invalid recent-folder color was not reset to the theme default.");
+        store.Save(new UserSettings { RecentFolderBackground = "#123456" });
+        Check(new SettingsStore(directory).Load().RecentFolderBackground == "#123456",
+            "A recent-folder color did not round-trip through settings.json.");
         Check(Path.Combine(directory, "recent.json") == new SettingsStore(directory).RecentFilePath,
             "The recent file is not stored beside settings.json.");
 

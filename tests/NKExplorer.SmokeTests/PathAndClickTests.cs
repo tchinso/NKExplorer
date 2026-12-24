@@ -1,10 +1,14 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using NKExplorer.Configuration;
 using NKExplorer.Core;
 using NKExplorer.FileOperations;
 using NKExplorer.UI;
 using static NKExplorer.SmokeTests.Program;
+using Color = Avalonia.Media.Color;
 
 namespace NKExplorer.SmokeTests;
 
@@ -309,6 +313,96 @@ internal static class PathAndClickTests
             Dispatcher.UIThread.RunJobs();
             Check(tab.Preview.AllEntries.Single(entry => entry.Name == "child").IsRecentFolder,
                 "Re-enabling recent highlighting did not restore existing highlights.");
+
+            // The highlight fills the whole details row and tile, using a configurable color
+            // and a contrasting text color; selection and hover keep their own state.
+            window.SettingsForTests.FontSize = 13;
+            window.SettingsForTests.TileItemSpacing = 8;
+            await window.ApplySettingsAsync();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            Border? recentRow = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            Check(recentRow?.Background is SolidColorBrush { Color: var defaultHighlight } && defaultHighlight != Colors.Transparent &&
+                (defaultHighlight == Color.Parse("#B9DCFF") || defaultHighlight == Color.Parse("#245781")),
+                "A recent folder row did not fill its whole background with the theme highlight color.");
+            Color defaultColor = ((SolidColorBrush)recentRow!.Background!).Color;
+            TextBlock? recentName = recentRow.GetVisualDescendants().OfType<TextBlock>()
+                .FirstOrDefault(text => text.Classes.Contains("fileName"));
+            Check(recentName?.Foreground is SolidColorBrush { Color: var defaultForeground } &&
+                defaultForeground == ContrastColor(defaultColor),
+                "Recent row text did not use the contrasting foreground color.");
+            Check(recentRow.BorderThickness.Left == 0, "The old left-only highlight bar is still present.");
+
+            window.SettingsForTests.RecentFolderBackground = "#FFCC00";
+            await window.ApplySettingsAsync();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            recentRow = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            recentName = recentRow?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("fileName"));
+            Check(recentRow?.Background is SolidColorBrush { Color: var customHighlight } && customHighlight == Color.Parse("#FFCC00"),
+                "A custom recent-folder color was not applied to the whole details row.");
+            Check(recentName?.Foreground is SolidColorBrush { Color: var customForeground } && customForeground == Colors.Black,
+                "The custom bright recent-folder color did not choose black text.");
+
+            tab.SetTileView(true);
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            Border? recentTile = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("tile") && border.Classes.Contains("recent"));
+            Check(recentTile?.Background is SolidColorBrush { Color: var tileHighlight } && tileHighlight == Color.Parse("#FFCC00"),
+                "The custom recent-folder color did not fill the whole tile.");
+            TextBlock? tileName = recentTile?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("tileName"));
+            Check(tileName?.Foreground is SolidColorBrush { Color: var tileForeground } && tileForeground == Colors.Black,
+                "The recent tile did not choose the contrasting text color.");
+            tab.SelectAll();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            recentTile = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("tile") && border.Classes.Contains("recent"));
+            tileName = recentTile?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("tileName"));
+            Check(recentTile is not null && recentTile.Classes.Contains("selected") &&
+                recentTile.Background is SolidColorBrush { Color: var selectedTile } && selectedTile != Color.Parse("#FFCC00") &&
+                tileName?.Foreground is SolidColorBrush { Color: var selectedForeground } && selectedForeground != Colors.Black,
+                "Selection did not override the recent tile highlight and text color.");
+            tab.Preview.ClearSelection();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            recentTile = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("tile") && border.Classes.Contains("recent"));
+            Color restoredTile = (recentTile?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
+            Check(recentTile?.Background is SolidColorBrush && restoredTile == Color.Parse("#FFCC00"),
+                "Deselecting did not restore the recent tile highlight.");
+
+            // With no highlight color, a custom explorer background selects a matching default.
+            tab.SetTileView(false);
+            window.SettingsForTests.RecentFolderBackground = null;
+            window.SettingsForTests.ExplorerBackground = "#202020";
+            await window.ApplySettingsAsync();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            recentRow = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            recentName = recentRow?.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(text => text.Classes.Contains("fileName"));
+            Color darkHighlight = (recentRow?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
+            Color darkForeground = (recentName?.Foreground as SolidColorBrush)?.Color ?? Colors.Transparent;
+            Check(darkHighlight == Color.Parse("#245781") && darkForeground == Colors.White,
+                "A custom dark explorer background did not choose the dark recent highlight and white text.");
+
+            // Restoring both defaults returns the highlight brush to the theme dictionary.
+            window.SettingsForTests.RecentFolderBackground = null;
+            window.SettingsForTests.ExplorerBackground = null;
+            await window.ApplySettingsAsync();
+            await Task.Delay(80);
+            Dispatcher.UIThread.RunJobs();
+            Check(window.ExplorerBorder.Resources.Count == 0,
+                "Resetting the highlight color left a local override behind.");
+            recentRow = await FindVisualAsync<Border>(tab.Preview,
+                border => border.Classes.Contains("detailsRow") && border.Classes.Contains("recent"));
+            Color restoredHighlight = (recentRow?.Background as SolidColorBrush)?.Color ?? Colors.Transparent;
+            Check(restoredHighlight == Color.Parse("#B9DCFF") || restoredHighlight == Color.Parse("#245781"),
+                "The theme default recent highlight was not restored.");
         }
         finally
         {
@@ -318,7 +412,8 @@ internal static class PathAndClickTests
         Check(store.LoadRecent().FirstOrDefault() == folders[0] && store.LoadRecent().Count == 5,
             "Closing the window did not save the limited recent history once.");
         UserSettings saved = store.Load();
-        Check(saved.RecentLimit == 5 && saved.HighlightRecentFolders && saved.TileItemSpacing == 16 && saved.FontSize == 16,
+        Check(saved.RecentLimit == 5 && saved.HighlightRecentFolders && saved.TileItemSpacing == 8 && saved.FontSize == 13 &&
+            saved.RecentFolderBackground is null && saved.ExplorerBackground is null,
             "The in-memory settings were not persisted with the window close.");
 
         // With saving off, navigation is not written to disk and another window does not see it.
@@ -352,5 +447,30 @@ internal static class PathAndClickTests
         }
         Check(offStore.LoadRecent().SequenceEqual([folders[7]]),
             "Closing a window with saving off changed recent.json.");
+    }
+
+    private static async Task<T?> FindVisualAsync<T>(Visual root, Func<T, bool> match) where T : Visual
+    {
+        for (int attempt = 0; attempt < 80; attempt++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            T? found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match);
+            if (found is not null) return found;
+            await Task.Delay(15);
+        }
+        return null;
+    }
+
+    private static Color ContrastColor(Color background)
+    {
+        static double Linear(byte channel)
+        {
+            double value = channel / 255.0;
+            return value <= 0.03928 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+        }
+        double luminance = 0.2126 * Linear(background.R) + 0.7152 * Linear(background.G) + 0.0722 * Linear(background.B);
+        double whiteContrast = 1.05 / (luminance + 0.05);
+        double blackContrast = (luminance + 0.05) / 0.05;
+        return whiteContrast >= blackContrast ? Colors.White : Colors.Black;
     }
 }

@@ -61,6 +61,44 @@ internal static class AppearanceResources
         ApplyAreaBackground(window, window.ExplorerBorder, "ExplorerBackgroundBrush", settings.ExplorerBackground);
         ApplyAreaBackground(window, window.NavigationBorder, "NavigationBackgroundBrush", settings.NavigationBackground);
         ApplyAreaBackground(window, window.StatusBorder, "StatusBackgroundBrush", settings.StatusBackground);
+        ApplyRecentFolderColors(window, settings);
+    }
+
+    /// <summary>
+    /// Applies the full-row recent-folder highlight color and a contrasting text
+    /// color. With no custom highlight color and a customized explorer background,
+    /// the default highlight follows that background's brightness; otherwise the
+    /// theme dictionary supplies the default.
+    /// </summary>
+    private static void ApplyRecentFolderColors(MainWindow window, UserSettings settings)
+    {
+        Border? explorer = window.ExplorerBorder;
+        if (explorer is null) return;
+        explorer.Resources.Remove("RecentFolderBrush");
+        explorer.Resources.Remove("RecentFolderHoverBrush");
+        explorer.Resources.Remove("RecentFolderForegroundBrush");
+        string? custom = SettingsStore.NormalizeColor(settings.RecentFolderBackground);
+        Color? color = custom is null ? null : Color.Parse(custom);
+        if (color is null)
+        {
+            string? explorerColor = SettingsStore.NormalizeColor(settings.ExplorerBackground);
+            if (explorerColor is null) return;
+            color = Color.Parse(RelativeLuminance(Color.Parse(explorerColor)) > 0.42 ? "#B9DCFF" : "#245781");
+        }
+        Color background = color.Value;
+        bool lightBackground = RelativeLuminance(background) > 0.42;
+        explorer.Resources["RecentFolderBrush"] = new SolidColorBrush(background);
+        explorer.Resources["RecentFolderHoverBrush"] = new SolidColorBrush(Mix(background,
+            lightBackground ? Colors.Black : Colors.White, 0.08));
+        explorer.Resources["RecentFolderForegroundBrush"] = new SolidColorBrush(ContrastForeground(background));
+    }
+
+    private static Color ContrastForeground(Color background)
+    {
+        double luminance = RelativeLuminance(background);
+        double whiteContrast = 1.05 / (luminance + 0.05);
+        double blackContrast = (luminance + 0.05) / 0.05;
+        return whiteContrast >= blackContrast ? Colors.White : Colors.Black;
     }
 
     private static void ApplyAreaBackground(Window window, Border? area, string brushKey, string? colorText)
@@ -87,7 +125,6 @@ internal static class AppearanceResources
         area.Resources["ListBoxItemBackgroundSelectedPointerOver"] = new SolidColorBrush(Mix(background, Color.Parse(lightBackground ? "#1A6FD4" : "#4E9EFA"), lightBackground ? 0.25 : 0.38));
         area.Resources["ListBoxItemBackgroundSelectedPressed"] = new SolidColorBrush(Mix(background, Color.Parse(lightBackground ? "#1A6FD4" : "#4E9EFA"), lightBackground ? 0.30 : 0.44));
         area.Resources["SelectedRowBrush"] = new SolidColorBrush(Mix(background, Color.Parse(lightBackground ? "#1A6FD4" : "#4E9EFA"), lightBackground ? 0.18 : 0.30));
-        area.Resources["RecentFolderBrush"] = new SolidColorBrush(Mix(background, Color.Parse(lightBackground ? "#1A6FD4" : "#4E9EFA"), 0.08));
         area.Resources["PanelBorderBrush"] = new SolidColorBrush(Mix(background, lightBackground ? Colors.Black : Colors.White, 0.14));
         area.Resources["ContentBackgroundBrush"] = new SolidColorBrush(Mix(background, lightBackground ? Colors.White : Colors.Black, 0.35));
         area.Resources["HeaderBackgroundBrush"] = new SolidColorBrush(Mix(background, lightBackground ? Colors.Black : Colors.White, 0.04));

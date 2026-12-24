@@ -3,8 +3,11 @@
     Builds the self-contained NKExplorer executable and the Inno Setup installer.
 
 .DESCRIPTION
-    Both deliverables come from one verified single-file publish, so the installed
-    application and the standalone executable are identical.
+    The standalone is one self-contained single-file executable. The installer is
+    built from a second, folder-based self-contained publish of the same project
+    and version, so the scheduled administrator task runs protected runtime files
+    in Program Files instead of extracting native libraries to a user-writable
+    temporary folder.
 
     The repository's local .NET 10 SDK and Inno Setup 6 are preferred and the tools
     on PATH are used as a fallback. Every external command is checked; a failed
@@ -53,11 +56,12 @@ try {
 
     $stagingRoot = Join-Path $root "artifacts\publish-$stamp"
     $publishDirectory = Join-Path $stagingRoot 'publish'
+    $installedDirectory = Join-Path $stagingRoot 'installed'
     $installerDirectory = Join-Path $stagingRoot 'installer'
     $buildTemp = Join-Path $root '.tools\buildtemp'
     $nugetPackages = Join-Path $env:USERPROFILE '.nuget\packages'
     $distDirectory = Join-Path $root 'dist'
-    New-Item -ItemType Directory -Force -Path $publishDirectory, $installerDirectory, $buildTemp, $distDirectory | Out-Null
+    New-Item -ItemType Directory -Force -Path $publishDirectory, $installedDirectory, $installerDirectory, $buildTemp, $distDirectory | Out-Null
 
     "NKExplorer $version"
     "dotnet : $dotnet"
@@ -86,6 +90,21 @@ try {
             -p:DebugType=None -p:DebugSymbols=false -p:NuGetAudit=false `
             -o $publishDirectory
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
+
+        # Installed folder deployment: no single-file extraction, so the elevated
+        # task never loads runtime files from a user-writable temporary folder.
+        & $dotnet restore (Join-Path $root 'NKExplorer.csproj') -r $Runtime `
+            -p:SelfContained=true -p:PublishSingleFile=false `
+            --source $nugetPackages --source (Join-Path $root '.tools\nuget') -p:NuGetAudit=false
+        if ($LASTEXITCODE -ne 0) { throw "dotnet restore (installed) failed with exit code $LASTEXITCODE." }
+
+        & $dotnet publish (Join-Path $root 'NKExplorer.csproj') -c $Configuration -r $Runtime `
+            --self-contained true --no-restore `
+            -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -p:StartupHookSupport=false `
+            -p:PublishTrimmed=false -p:PublishReadyToRun=false `
+            -p:DebugType=None -p:DebugSymbols=false -p:NuGetAudit=false `
+            -o $installedDirectory
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish (installed) failed with exit code $LASTEXITCODE." }
     }
     finally {
         $env:TEMP = $previousTemp
@@ -105,7 +124,24 @@ try {
         throw 'The published executable is unexpectedly small; the single-file publish probably failed.'
     }
 
-    & $iscc "/DSourceExe=$publishedExe" "/DAppVersion=$version" "/O$installerDirectory" '/FNKExplorer-Setup' (Join-Path $root 'installer\NKExplorer.iss')
+    $installedExe = Join-Path $installedDirectory 'NKExplorer.exe'
+    foreach ($required in @('NKExplorer.exe', 'NKExplorer.dll', 'NKExplorer.deps.json', 'NKExplorer.runtimeconfig.json', 'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $installedDirectory $required))) {
+            throw "The installed folder publish is missing $required."
+        }
+    }
+    $installedFiles = @(Get-ChildItem -LiteralPath $installedDirectory -File -Recurse)
+    if ($installedFiles.Count -lt 10) {
+        throw "The installed folder publish is unexpectedly small: $($installedFiles.Count) files."
+    }
+    if ((Get-Item -LiteralPath $installedExe).Length -lt 50KB) {
+        throw 'The installed folder apphost is unexpectedly small.'
+    }
+    if (@(Get-ChildItem -LiteralPath $installedDirectory -Filter '*.pdb' -File -Recurse).Count -ne 0) {
+        throw 'Symbol files leaked into the installed folder publish.'
+    }
+
+    & $iscc "/DSourceDir=$installedDirectory" "/DAppVersion=$version" "/O$installerDirectory" '/FNKExplorer-Setup' (Join-Path $root 'installer\NKExplorer.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE." }
 
     $setupExe = Join-Path $installerDirectory 'NKExplorer-Setup.exe'

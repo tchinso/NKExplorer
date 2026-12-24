@@ -12,7 +12,9 @@
           <SolidColorBrush x:Key="SubtlePressedBrush" Color="#DFE3EA" />
           <SolidColorBrush x:Key="AccentBrush" Color="#1A6FD4" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#E1EDFB" />
-          <SolidColorBrush x:Key="RecentFolderBrush" Color="#EEF6FE" />
+          <SolidColorBrush x:Key="RecentFolderBrush" Color="#B9DCFF" />
+          <SolidColorBrush x:Key="RecentFolderHoverBrush" Color="#A9D2FA" />
+          <SolidColorBrush x:Key="RecentFolderForegroundBrush" Color="#000000" />
           <SolidColorBrush x:Key="TabAreaBackgroundBrush" Color="#FAFBFC" />
           <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#FAFBFC" />
           <SolidColorBrush x:Key="ExplorerBackgroundBrush" Color="#FFFFFF" />
@@ -37,7 +39,9 @@
           <SolidColorBrush x:Key="SubtlePressedBrush" Color="#313949" />
           <SolidColorBrush x:Key="AccentBrush" Color="#4E9EFA" />
           <SolidColorBrush x:Key="AccentSoftBrush" Color="#253A56" />
-          <SolidColorBrush x:Key="RecentFolderBrush" Color="#223247" />
+          <SolidColorBrush x:Key="RecentFolderBrush" Color="#245781" />
+          <SolidColorBrush x:Key="RecentFolderHoverBrush" Color="#2D6796" />
+          <SolidColorBrush x:Key="RecentFolderForegroundBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="TabAreaBackgroundBrush" Color="#1B1F27" />
           <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#1B1F27" />
           <SolidColorBrush x:Key="ExplorerBackgroundBrush" Color="#1F232C" />
@@ -206,14 +210,6 @@
   </Style>
   <Style Selector="Border.detailsRow.recent">
     <Setter Property="Background" Value="{DynamicResource RecentFolderBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-    <Setter Property="BorderThickness" Value="2,0,0,0" />
-  </Style>
-  <Style Selector="ListBoxItem:pointerover Border.detailsRow.recent">
-    <Setter Property="Background" Value="Transparent" />
-  </Style>
-  <Style Selector="ListBoxItem:selected Border.detailsRow.recent">
-    <Setter Property="Background" Value="Transparent" />
   </Style>
   <Style Selector="TextBlock.cell">
     <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
@@ -244,11 +240,7 @@
   </Style>
   <Style Selector="Border.tile.recent">
     <Setter Property="Background" Value="{DynamicResource RecentFolderBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-  </Style>
-  <Style Selector="Border.tile.selected">
-    <Setter Property="Background" Value="{DynamicResource SelectedRowBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource RecentFolderBrush}" />
   </Style>
   <Style Selector="TextBlock.tileName">
     <Setter Property="FontSize" Value="{DynamicResource CellFontSize}" />
@@ -257,6 +249,40 @@
   </Style>
   <Style Selector="TextBlock.tileDetail">
     <Setter Property="FontSize" Value="{DynamicResource TileDetailFontSize}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+  </Style>
+
+  <!-- Recent-folder full-cell highlight: text and state priority come after the base text styles -->
+  <Style Selector="Border.detailsRow.recent TextBlock.fileName, Border.detailsRow.recent TextBlock.cell, Border.detailsRow.recent TextBlock.cellRight">
+    <Setter Property="Foreground" Value="{DynamicResource RecentFolderForegroundBrush}" />
+  </Style>
+  <Style Selector="Border.tile.recent TextBlock.tileName, Border.tile.recent TextBlock.tileDetail">
+    <Setter Property="Foreground" Value="{DynamicResource RecentFolderForegroundBrush}" />
+  </Style>
+  <Style Selector="ListBoxItem:pointerover Border.detailsRow.recent">
+    <Setter Property="Background" Value="{DynamicResource RecentFolderHoverBrush}" />
+  </Style>
+  <Style Selector="Border.tile.recent:pointerover">
+    <Setter Property="Background" Value="{DynamicResource RecentFolderHoverBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource RecentFolderHoverBrush}" />
+  </Style>
+  <Style Selector="ListBoxItem:selected Border.detailsRow.recent">
+    <Setter Property="Background" Value="{DynamicResource ListBoxItemBackgroundSelected}" />
+  </Style>
+  <Style Selector="ListBoxItem:selected Border.detailsRow.recent TextBlock.fileName">
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+  </Style>
+  <Style Selector="ListBoxItem:selected Border.detailsRow.recent TextBlock.cell, ListBoxItem:selected Border.detailsRow.recent TextBlock.cellRight">
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+  </Style>
+  <Style Selector="Border.tile.selected">
+    <Setter Property="Background" Value="{DynamicResource SelectedRowBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="Border.tile.recent.selected TextBlock.tileName">
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+  </Style>
+  <Style Selector="Border.tile.recent.selected TextBlock.tileDetail">
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
   </Style>
 

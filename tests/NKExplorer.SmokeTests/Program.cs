@@ -53,6 +53,8 @@ internal static class Program
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Administrator elevation decision", AdministratorLaunchTests.TestElevationDecision),
                 ("Administrator desktop shortcut", AdministratorLaunchTests.TestAdministratorShortcut),
+                ("Administrator task definition rules", AdministratorTaskTests.TestTaskDefinitionRules),
+                ("Administrator internal commands", AdministratorTaskTests.TestAdministratorCommands),
                 ("Split workspace drop policy and layouts", SplitViewTests.TestDropPolicy),
                 ("Windows Shell copy, move and rename", TestShellFileOperations),
                 ("Windows Shell long-path copy capability", TestLongPathShellCopy),
@@ -1934,7 +1936,7 @@ internal static class Program
         };
 
         List<MenuItem> rootItems = builder.Build(entries);
-        Check(rootItems.Count == 3, $"The root menu showed {rootItems.Count} items instead of favorites plus '더 보기'.");
+        Check(rootItems.Count == 4, $"The root menu showed {rootItems.Count} items instead of favorites, '더 보기' and the original menu.");
         var rootFavorite = rootItems[0] as ShellContextMenu.FavoriteMenuItem;
         var rootProperties = rootItems[1] as ShellContextMenu.FavoriteMenuItem;
         Check(rootFavorite is { HasStar: false } &&
@@ -1943,11 +1945,14 @@ internal static class Program
         Check(rootProperties is { HasStar: false } &&
             string.Equals(rootProperties.Header as string, "속성", StringComparison.Ordinal),
             "A nested root favorite gained a star or lost its header.");
-        Check(rootItems[2] is MenuItem { Header: "더 보기" }, "The '더 보기' submenu was not last.");
+        Check(rootItems[2] is MenuItem { Header: "더 보기" }, "The '더 보기' submenu was not before the original menu.");
+        Check(rootItems[3] is MenuItem { Header: "Windows 원본 메뉴" } &&
+            rootItems[3] is not ShellContextMenu.FavoriteMenuItem,
+            "The original Windows menu was not the last root item without a favorite star.");
 
         var more = (MenuItem)rootItems[2];
         List<MenuItem> moreItems = more.Items.OfType<MenuItem>().ToList();
-        Check(moreItems.Count == 5, $"The '더 보기' menu showed {moreItems.Count} shell items instead of 5.");
+        Check(moreItems.Count == 4, $"The '더 보기' menu showed {moreItems.Count} shell items instead of 4.");
         Check(moreItems[0] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: false },
             "An unregistered command did not show an empty star.");
         Check(moreItems[1] is ShellContextMenu.FavoriteMenuItem { HasStar: true, IsStarred: true },
@@ -1960,11 +1965,9 @@ internal static class Program
             .OfType<ShellContextMenu.FavoriteMenuItem>().Single(item => (string)item.Header! == "사용 안 함");
         Check(disabled is { HasStar: true, ShellEnabled: false, IsEnabled: true },
             "A disabled shell command lost its interactive, unstarred state.");
-        Check(more.Items.OfType<Separator>().Count() == 2 &&
-            more.Items[^1] is MenuItem { Header: "Windows 원본 메뉴" },
-            "Separators or the original Windows menu were misplaced.");
-        Check(more.Items[^1] is not ShellContextMenu.FavoriteMenuItem,
-            "The original Windows menu gained a favorite star.");
+        Check(more.Items.OfType<Separator>().Count() == 1 &&
+            moreItems.All(item => !string.Equals(item.Header as string, "Windows 원본 메뉴", StringComparison.Ordinal)),
+            "The original Windows menu should be outside '더 보기' with only the shell separator inside.");
 
         moreItems[0].RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
         Check(commands == 1, "Clicking a like-any command did not invoke it exactly once.");
@@ -1986,8 +1989,29 @@ internal static class Program
         Check(saves == 3 && commands == 1 && favorites.Contains("verb:disabled") && disabled.IsStarred,
             "A disabled shell command could not be starred.");
 
-        ((MenuItem)more.Items[more.Items.Count - 1]!).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
-        Check(originals == 1, "The original Windows menu action was not invoked.");
+        var rootOriginal = (MenuItem)rootItems[3];
+        rootOriginal.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        Check(originals == 1, "The original Windows menu action was not invoked exactly once from the root.");
+
+        // An empty shell list still leaves the original menu at the root.
+        List<MenuItem> emptyItems = builder.Build(Array.Empty<ShellMenuEntry>());
+        Check(emptyItems.Count == 1 && emptyItems[0] is MenuItem { Header: "Windows 원본 메뉴" },
+            "An empty shell menu did not keep only the original Windows menu.");
+
+        // App-owned commands stay at the top while the original menu stays at the bottom.
+        int appClicks = 0;
+        var appHost = new MenuItem();
+        var appCommands = new List<ShellContextAppCommand> { new("왼쪽 뷰에서 열기", () => appClicks++) };
+        ShellContextMenu.FillLoaded(appHost.Items, appCommands, builder.Build(entries));
+        Check(appHost.Items.Count == 7 && appHost.Items[0] is MenuItem { Header: "왼쪽 뷰에서 열기" } &&
+            appHost.Items[1] is Separator &&
+            appHost.Items[^1] is MenuItem { Header: "Windows 원본 메뉴" } &&
+            appHost.Items[^1] is not ShellContextMenu.FavoriteMenuItem,
+            "App commands, favorites and the root original menu were not ordered as expected.");
+        ((MenuItem)appHost.Items[0]!).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        ((MenuItem)appHost.Items[^1]!).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.MenuItem.ClickEvent));
+        Check(appClicks == 1 && originals == 2,
+            "App commands or the original root menu did not invoke their actions.");
     }
 
     private static async Task<string> CheckCancelledNativeMenuAsync(string directory)

@@ -326,21 +326,13 @@ public sealed class SettingsStore
         settings.ExplorerBackground = NormalizeColor(settings.ExplorerBackground);
         settings.NavigationBackground = NormalizeColor(settings.NavigationBackground);
         settings.StatusBackground = NormalizeColor(settings.StatusBackground);
+        settings.RecentFolderBackground = NormalizeColor(settings.RecentFolderBackground);
 
         var layouts = new List<TabLayoutSettings>();
         foreach (TabLayoutSettings? layout in settings.TabLayouts ?? [])
         {
-            if (layout is null) continue;
-            var savedPaths = layout.Paths ?? [];
-            int savedPane = Math.Clamp(layout.ActivePaneIndex, 0, Math.Max(0, savedPaths.Count - 1));
-            int selectedPane = savedPaths.Take(savedPane + 1).Count(path => !string.IsNullOrWhiteSpace(path)) - 1;
-            var paths = savedPaths.Where(path => !string.IsNullOrWhiteSpace(path)).Take(4).ToList();
-            if (paths.Count == 0) continue;
-            layouts.Add(new TabLayoutSettings
-            {
-                Paths = paths,
-                ActivePaneIndex = Math.Clamp(selectedPane, 0, paths.Count - 1)
-            });
+            TabLayoutSettings? normalized = TabLayoutSettings.Normalize(layout);
+            if (normalized is not null) layouts.Add(normalized);
         }
         settings.TabLayouts = layouts;
         return settings;

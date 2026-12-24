@@ -9,9 +9,9 @@ using Avalonia.Media;
 namespace NKExplorer.UI;
 
 /// <summary>
-/// Builds the visual split layout for one ExplorerWorkspace. Pane views are
-/// reparented into labeled hosts; the active pane receives an accent border and
-/// each pane shows a trimmed path header while the workspace is split.
+/// Builds the vertical split layout for one ExplorerWorkspace. Every pane is a
+/// full-height column; the active pane receives an accent border and each pane
+/// shows a trimmed path header while the workspace is split.
 /// </summary>
 internal sealed class SplitViewHost : UserControl, IDisposable
 {
@@ -66,27 +66,22 @@ internal sealed class SplitViewHost : UserControl, IDisposable
         }
 
         var grid = new Grid();
-        var columns = new ColumnDefinitions("*,5,*");
-        var rows = new RowDefinitions("*,5,*");
-        grid.ColumnDefinitions = count == 1 ? new ColumnDefinitions("*") : columns;
-        grid.RowDefinitions = count <= 2 ? new RowDefinitions("*") : rows;
+        grid.ColumnDefinitions = new ColumnDefinitions(count == 1 ? "*" : "*," + string.Join(",", Enumerable.Range(1, count - 1).Select(_ => "5,*")));
+        grid.RowDefinitions = new RowDefinitions("*");
 
         for (int index = 0; index < count; index++)
         {
             ExplorerTab pane = workspace.Panes[index];
-            (int row, int column, int rowSpan, int columnSpan) = ExplorerWorkspace.SlotOf(count, index);
             PaneHost host = CreateHost(pane, index);
-            Grid.SetRow(host.Container, row);
-            Grid.SetColumn(host.Container, column);
-            Grid.SetRowSpan(host.Container, rowSpan);
-            Grid.SetColumnSpan(host.Container, columnSpan);
+            Grid.SetRow(host.Container, 0);
+            Grid.SetColumn(host.Container, index * 2);
             grid.Children.Add(host.Container);
             hosts.Add(host);
         }
 
-        if (count > 1)
+        // One vertical splitter for each boundary between two columns.
+        for (int index = 1; index < count; index++)
         {
-            // Vertical splitter separating left and right columns.
             var vertical = new GridSplitter
             {
                 Classes = { "splitter" },
@@ -95,47 +90,16 @@ internal sealed class SplitViewHost : UserControl, IDisposable
                 Width = 5,
                 MinWidth = 5,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch
             };
-            Grid.SetColumn(vertical, 1);
+            Grid.SetColumn(vertical, index * 2 - 1);
             Grid.SetRow(vertical, 0);
-            Grid.SetRowSpan(vertical, 3);
             grid.Children.Add(vertical);
-        }
-        if (count == 3)
-        {
-            var horizontal = MakeRowSplitter();
-            Grid.SetColumn(horizontal, 2);
-            Grid.SetRow(horizontal, 1);
-            grid.Children.Add(horizontal);
-        }
-        else if (count == 4)
-        {
-            var left = MakeRowSplitter();
-            Grid.SetColumn(left, 0);
-            Grid.SetRow(left, 1);
-            grid.Children.Add(left);
-            var right = MakeRowSplitter();
-            Grid.SetColumn(right, 2);
-            Grid.SetRow(right, 1);
-            grid.Children.Add(right);
         }
 
         Content = grid;
         Refresh();
     }
-
-    private static GridSplitter MakeRowSplitter() => new()
-    {
-        Classes = { "splitter" },
-        ResizeDirection = GridResizeDirection.Rows,
-        ResizeBehavior = GridResizeBehavior.PreviousAndNext,
-        Height = 5,
-        MinHeight = 5,
-        Width = double.NaN,
-        HorizontalAlignment = HorizontalAlignment.Stretch,
-        VerticalAlignment = VerticalAlignment.Stretch,
-    };
 
     private PaneHost CreateHost(ExplorerTab pane, int index)
     {

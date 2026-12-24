@@ -4,7 +4,7 @@
              Background="Transparent">
   <UserControl.Resources>
     <DataTemplate x:Key="DetailsRow">
-      <Border Classes="detailsRow" Classes.recent="{Binding IsRecentFolder}" Background="Transparent">
+      <Border Classes="detailsRow" Classes.recent="{Binding IsRecentFolder}">
       <Grid Classes="detailGrid" ColumnDefinitions="*,150,110,100,110,90" ClipToBounds="True" Height="{DynamicResource ListItemHeight}" Background="Transparent">
         <Grid Grid.Column="0" ColumnDefinitions="Auto,*">
           <Panel Width="20" Height="20" Margin="6,0,10,0" VerticalAlignment="Center">

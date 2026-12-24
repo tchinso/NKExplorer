@@ -17,11 +17,23 @@ internal enum AdministratorShortcutOutcome
 
 internal sealed record AdministratorShortcutResult(AdministratorShortcutOutcome Outcome, string Message, string? ShortcutPath = null);
 
-internal enum AdministratorShortcutState { Missing, Current, DifferentTarget, NotAvailable }
+internal enum AdministratorShortcutState
+{
+    Missing,
+    Current,
+    Outdated,
+    DifferentTarget,
+    TaskMissing,
+    TaskDisabled,
+    TaskConflict,
+    TaskUnavailable,
+    TaskError,
+    NotAvailable
+}
 
 internal sealed record AdministratorShortcutStatus(AdministratorShortcutState State, string Message, string? TargetPath = null);
 
-/// <summary>Creates and removes the standard desktop shortcut that asks Windows for elevation.</summary>
+/// <summary>Creates and removes the desktop shortcut that launches the registered elevated task.</summary>
 internal interface IAdministratorShortcutService
 {
     AdministratorShortcutStatus GetStatus();
@@ -30,156 +42,233 @@ internal interface IAdministratorShortcutService
 }
 
 /// <summary>
-/// A standard Windows desktop shortcut named "NKExplorer (관리자).lnk" whose target
-/// is the deployed NKExplorer.exe and whose link carries the "run as administrator"
-/// flag. Launching it goes through the normal Windows consent prompt; it does not
-/// register scheduled tasks or bypass UAC. Same-named shortcuts owned by something
-/// else are never overwritten or removed.
+/// A desktop shortcut named "NKExplorer (관리자).lnk" that runs the protected
+/// installed NKExplorer.exe with the fixed --nk-run-admin-task argument. That
+/// command asks the per-user Task Scheduler task registered by Setup to launch
+/// the protected installed executable with highest privileges, so the shortcut
+/// itself needs no runas flag and shows no UAC prompt. Same-named shortcuts or
+/// files owned by anything else are never overwritten or removed.
 /// </summary>
 internal sealed class DesktopAdministratorShortcut : IAdministratorShortcutService
 {
     internal const string ShortcutFileName = "NKExplorer (관리자).lnk";
+    internal const string Description = "NKExplorer (관리자)";
+    internal const string RunTaskArgument = AdministratorTaskSpec.RunTaskArgument;
     private const uint SldfRunAsUser = 0x00002000;
 
+    private readonly InstallationInfo installation;
+    private readonly IAdministratorTaskService tasks;
     private readonly string desktopDirectory;
-    private readonly string? targetOverride;
 
-    /// <summary>Uses the current user's desktop and the running deployed executable.</summary>
-    internal DesktopAdministratorShortcut() : this(null, null) { }
-
-    /// <summary>Test seam: an explicit desktop folder and deployed executable path.</summary>
-    internal DesktopAdministratorShortcut(string? desktopDirectory, string? targetOverride)
+    internal DesktopAdministratorShortcut(InstallationInfo installation, IAdministratorTaskService tasks,
+        string? desktopDirectoryOverride = null)
     {
-        this.desktopDirectory = desktopDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        this.targetOverride = targetOverride;
+        this.installation = installation ?? throw new ArgumentNullException(nameof(installation));
+        this.tasks = tasks ?? throw new ArgumentNullException(nameof(tasks));
+        desktopDirectory = desktopDirectoryOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     }
 
-    internal string ShortcutPath => Path.Combine(desktopDirectory, ShortcutFileName);
+    /// <summary>Uses the running installed executable, real Task Scheduler and current user's desktop.</summary>
+    internal static DesktopAdministratorShortcut CreateDefault() =>
+        new(InstallationInfo.Detect(), new WindowsAdministratorTaskService());
+
+    internal string ShortcutPath => string.IsNullOrWhiteSpace(desktopDirectory)
+        ? string.Empty : Path.Combine(desktopDirectory, ShortcutFileName);
 
     public AdministratorShortcutStatus GetStatus()
     {
-        if (!TryGetTarget(out string target, out string unavailable))
-            return new AdministratorShortcutStatus(AdministratorShortcutState.NotAvailable, unavailable);
-        if (!File.Exists(ShortcutPath))
+        if (!installation.IsInstalled)
+            return new AdministratorShortcutStatus(AdministratorShortcutState.NotAvailable,
+                installation.Problem ?? InstallationInfo.StandaloneMessage);
+        if (!HasUsableDesktopDirectory())
+            return new AdministratorShortcutStatus(AdministratorShortcutState.NotAvailable,
+                "바탕 화면 경로를 확인할 수 없어 관리자 바로가기를 사용할 수 없습니다.");
+
+        AdministratorTaskSpec spec = AdministratorTaskSpec.ForInstallation(installation);
+        AdministratorTaskStatus taskStatus = tasks.GetStatus(spec);
+        if (taskStatus.State != AdministratorTaskState.Current)
+            return MapTaskFailure(taskStatus);
+
+        string path = ShortcutPath;
+        if (!File.Exists(path))
             return new AdministratorShortcutStatus(AdministratorShortcutState.Missing,
-                "바탕 화면에 관리자 권한 실행 바로가기가 없습니다. 실행 시 Windows 권한 승인이 필요합니다.");
+                "관리자 바로가기가 없습니다. '관리자 바로가기 만들기'를 눌러 생성하세요.");
         try
         {
-            string? existing = OnSta(() => ReadTarget(ShortcutPath));
-            if (existing is not null && SamePath(existing, target))
+            if (IsReparsePoint(path))
+                return new AdministratorShortcutStatus(AdministratorShortcutState.DifferentTarget,
+                    "같은 이름의 재분석 지점이 있어 건드리지 않습니다.");
+            ShortcutInfo info = OnSta(() => ReadShortcut(path));
+            if (MatchesExpected(info))
                 return new AdministratorShortcutStatus(AdministratorShortcutState.Current,
-                    "바탕 화면에 관리자 권한 실행 바로가기가 있습니다. 실행할 때 Windows 권한 승인이 필요합니다.", existing);
+                    "관리자 바로가기가 준비되어 있습니다. 실행하면 Windows 승인 없이 관리자 권한으로 NKExplorer가 실행됩니다.",
+                    info.TargetPath);
+            if (IsLegacyOwned(info))
+                return new AdministratorShortcutStatus(AdministratorShortcutState.Outdated,
+                    "이전 방식의 바로가기입니다. '관리자 바로가기 만들기'를 눌러 승인 없이 실행되는 바로가기로 교체하세요.",
+                    info.TargetPath);
             return new AdministratorShortcutStatus(AdministratorShortcutState.DifferentTarget,
-                existing is null
-                    ? "같은 이름의 바로가기를 NKExplorer 바로가기로 확인할 수 없어 건드리지 않습니다."
-                    : "같은 이름의 다른 바로가기가 있어 덮어쓰지 않습니다.", existing);
+                "같은 이름의 다른 바로가기나 파일이 있어 건드리지 않습니다.", info.TargetPath);
         }
         catch (Exception exception) when (IsExpected(exception))
         {
             return new AdministratorShortcutStatus(AdministratorShortcutState.DifferentTarget,
-                "바로가기 상태를 확인할 수 없습니다: " + exception.Message);
+                "같은 이름의 바로가기를 NKExplorer 관리자 바로가기로 확인할 수 없어 건드리지 않습니다.");
         }
     }
 
     public AdministratorShortcutResult Create()
     {
-        if (!TryGetTarget(out string target, out string unavailable))
-            return new AdministratorShortcutResult(AdministratorShortcutOutcome.Failed, unavailable);
+        if (!installation.IsInstalled)
+            return Fail(installation.Problem ?? InstallationInfo.StandaloneMessage);
+        if (!HasUsableDesktopDirectory())
+            return Fail("바탕 화면 경로를 확인할 수 없어 관리자 바로가기를 만들 수 없습니다.");
+
+        AdministratorTaskSpec spec = AdministratorTaskSpec.ForInstallation(installation);
+        AdministratorTaskStatus taskStatus = tasks.GetStatus(spec);
+        if (taskStatus.State != AdministratorTaskState.Current)
+        {
+            AdministratorShortcutStatus mapped = MapTaskFailure(taskStatus);
+            return Fail(mapped.Message);
+        }
+
+        string path = ShortcutPath;
+        bool replacingLegacy = false;
+        if (File.Exists(path))
+        {
+            try
+            {
+                if (IsReparsePoint(path))
+                    return Conflict("같은 이름의 재분석 지점이 있어 덮어쓰지 않았습니다.");
+                ShortcutInfo info = OnSta(() => ReadShortcut(path));
+                if (MatchesExpected(info))
+                    return new AdministratorShortcutResult(AdministratorShortcutOutcome.AlreadyExists,
+                        "관리자 바로가기가 이미 있습니다.", path);
+                if (!IsLegacyOwned(info))
+                    return Conflict("같은 이름의 다른 바로가기나 파일이 있어 덮어쓰지 않았습니다.");
+                replacingLegacy = true;
+            }
+            catch (Exception exception) when (IsExpected(exception))
+            {
+                return Conflict("같은 이름의 파일을 NKExplorer 바로가기로 확인할 수 없어 덮어쓰지 않았습니다.");
+            }
+        }
+
+        string temporaryPath = Path.Combine(desktopDirectory, $".{ShortcutFileName}.{Guid.NewGuid():N}.tmp");
         try
         {
-            string path = ShortcutPath;
-            if (File.Exists(path))
-            {
-                string? existing = null;
-                try { existing = OnSta(() => ReadTarget(path)); }
-                catch (Exception exception) when (IsExpected(exception))
-                {
-                    // An unreadable same-named file is owned by someone else as far as
-                    // we can prove; never overwrite or delete it.
-                }
-                if (existing is not null && SamePath(existing, target))
-                    return new AdministratorShortcutResult(AdministratorShortcutOutcome.AlreadyExists,
-                        "바탕 화면에 NKExplorer 관리자 권한 실행 바로가기가 이미 있습니다.", path);
-                return new AdministratorShortcutResult(AdministratorShortcutOutcome.Conflict,
-                    "바탕 화면에 같은 이름의 다른 바로가기나 파일이 있어 덮어쓰지 않았습니다.", path);
-            }
-
             Directory.CreateDirectory(desktopDirectory);
             OnSta(() =>
             {
-                WriteShortcut(path, target);
+                WriteShortcut(temporaryPath, spec);
                 return true;
             });
+            File.Move(temporaryPath, path, overwrite: replacingLegacy);
+            ShortcutInfo written = OnSta(() => ReadShortcut(path));
+            if (!MatchesExpected(written))
+            {
+                try { File.Delete(path); } catch (Exception) { }
+                return Fail("만든 바로가기가 예상한 관리자 작업 바로가기와 달라 되돌렸습니다.");
+            }
             return new AdministratorShortcutResult(AdministratorShortcutOutcome.Created,
-                "바탕 화면에 'NKExplorer (관리자)' 바로가기를 만들었습니다. 실행할 때 Windows 권한 승인이 필요합니다.", path);
+                "관리자 바로가기를 만들었습니다. 실행하면 Windows 승인 없이 관리자 권한으로 NKExplorer가 실행됩니다.", path);
         }
         catch (Exception exception) when (IsExpected(exception))
         {
-            return new AdministratorShortcutResult(AdministratorShortcutOutcome.Failed,
-                "관리자 권한 실행 바로가기를 만들지 못했습니다: " + exception.Message);
+            try { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); } catch (Exception) { }
+            return Fail("관리자 바로가기를 만들지 못했습니다: " + exception.Message);
         }
     }
 
     public AdministratorShortcutResult Remove()
     {
+        if (ShortcutPath.Length == 0)
+            return Fail("바탕 화면 경로를 확인할 수 없습니다.");
         string path = ShortcutPath;
         if (!File.Exists(path))
             return new AdministratorShortcutResult(AdministratorShortcutOutcome.NotFound,
-                "제거할 관리자 권한 실행 바로가기가 없습니다.");
+                "제거할 관리자 바로가기가 없습니다.");
         try
         {
-            if (!TryGetTarget(out string target, out _)) target = string.Empty;
-            string? existing = OnSta(() => ReadTarget(path));
-            if (target.Length == 0 || existing is null || !SamePath(existing, target))
-                return new AdministratorShortcutResult(AdministratorShortcutOutcome.Conflict,
-                    "NKExplorer의 관리자 권한 실행 바로가기가 아니어서 삭제하지 않았습니다.", path);
+            if (IsReparsePoint(path))
+                return Conflict("재분석 지점은 삭제하지 않았습니다.");
+            ShortcutInfo info;
+            try { info = OnSta(() => ReadShortcut(path)); }
+            catch (Exception exception) when (IsExpected(exception))
+            {
+                return Conflict("같은 이름의 파일을 NKExplorer 바로가기로 확인할 수 없어 삭제하지 않았습니다.");
+            }
+            if (!MatchesExpected(info) && !IsLegacyOwned(info))
+                return Conflict("NKExplorer의 관리자 바로가기가 아니어서 삭제하지 않았습니다.");
             File.Delete(path);
             return new AdministratorShortcutResult(AdministratorShortcutOutcome.Removed,
-                "바탕 화면에서 관리자 권한 실행 바로가기를 제거했습니다.", path);
+                "관리자 바로가기를 제거했습니다.", path);
         }
         catch (Exception exception) when (IsExpected(exception))
         {
-            return new AdministratorShortcutResult(AdministratorShortcutOutcome.Failed,
-                "관리자 권한 실행 바로가기를 제거하지 못했습니다: " + exception.Message);
+            return Fail("관리자 바로가기를 제거하지 못했습니다: " + exception.Message);
         }
     }
 
-    private bool TryGetTarget(out string target, out string message)
+    private AdministratorShortcutResult Fail(string message) =>
+        new(AdministratorShortcutOutcome.Failed, message, ShortcutPath.Length == 0 ? null : ShortcutPath);
+
+    private AdministratorShortcutResult Conflict(string message) =>
+        new(AdministratorShortcutOutcome.Conflict, message, ShortcutPath);
+
+    private static AdministratorShortcutStatus MapTaskFailure(AdministratorTaskStatus status) => status.State switch
     {
-        string? candidate = targetOverride ?? Environment.ProcessPath;
-        target = string.Empty;
-        if (string.IsNullOrWhiteSpace(candidate))
-        {
-            message = "실행 파일 경로를 확인할 수 없어 바로가기를 만들 수 없습니다.";
+        AdministratorTaskState.Missing => new AdministratorShortcutStatus(AdministratorShortcutState.TaskMissing, status.Message),
+        AdministratorTaskState.Disabled => new AdministratorShortcutStatus(AdministratorShortcutState.TaskDisabled, status.Message),
+        AdministratorTaskState.Conflict => new AdministratorShortcutStatus(AdministratorShortcutState.TaskConflict, status.Message),
+        AdministratorTaskState.Unavailable => new AdministratorShortcutStatus(AdministratorShortcutState.TaskUnavailable, status.Message),
+        _ => new AdministratorShortcutStatus(AdministratorShortcutState.TaskError, status.Message)
+    };
+
+    private bool HasUsableDesktopDirectory() =>
+        !string.IsNullOrWhiteSpace(desktopDirectory) && Path.IsPathFullyQualified(desktopDirectory);
+
+    private bool MatchesExpected(ShortcutInfo info) =>
+        SamePath(info.TargetPath, installation.ExecutablePath) &&
+        string.Equals(info.Arguments, RunTaskArgument, StringComparison.Ordinal) &&
+        SamePath(info.WorkingDirectory, installation.FixedDirectory) &&
+        string.Equals(info.Description, Description, StringComparison.Ordinal) &&
+        SamePath(info.IconPath, installation.ExecutablePath) && info.IconIndex == 0 &&
+        !info.RunAsAdmin;
+
+    /// <summary>Recognizes only the previous direct-run links created by NKExplorer itself.</summary>
+    private bool IsLegacyOwned(ShortcutInfo info)
+    {
+        if (info.RunAsAdmin == false || !string.Equals(info.Arguments, string.Empty, StringComparison.Ordinal) ||
+            !string.Equals(info.Description, Description, StringComparison.Ordinal))
             return false;
-        }
-        string fileName = Path.GetFileName(candidate);
-        if (!string.Equals(fileName, "NKExplorer.exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(candidate))
-        {
-            message = "개발 실행(또는 dotnet 호스트)에서는 관리자 권한 실행 바로가기를 찾을 수 없습니다. 배포된 NKExplorer.exe에서 실행하세요.";
-            return false;
-        }
-        target = Path.GetFullPath(candidate);
-        message = string.Empty;
-        return true;
+        string legacyExecutable = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "NKExplorer", "NKExplorer.exe");
+        return SamePath(info.TargetPath, installation.ExecutablePath) || SamePath(info.TargetPath, legacyExecutable);
     }
 
-    private static bool SamePath(string first, string second)
+    private static bool SamePath(string? first, string? second)
     {
+        if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second)) return false;
         try
         {
-            return string.Equals(Path.GetFullPath(first), Path.GetFullPath(second), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(first)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(second)), StringComparison.OrdinalIgnoreCase);
         }
-        catch (ArgumentException)
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return false;
         }
     }
+
+    private static bool IsReparsePoint(string path) =>
+        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
 
     private static bool IsExpected(Exception exception) =>
         exception is IOException or UnauthorizedAccessException or System.Security.SecurityException
             or COMException or InvalidOperationException or ArgumentException or OverflowException
-            or PlatformNotSupportedException or NotSupportedException;
+            or PlatformNotSupportedException or NotSupportedException or System.Runtime.InteropServices.InvalidComObjectException
+            or System.Reflection.TargetInvocationException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException;
 
     private static T OnSta<T>(Func<T> action)
     {
@@ -195,7 +284,7 @@ internal sealed class DesktopAdministratorShortcut : IAdministratorShortcutServi
         return completion.Task.GetAwaiter().GetResult();
     }
 
-    private static void WriteShortcut(string path, string target)
+    private static void WriteShortcut(string path, AdministratorTaskSpec spec)
     {
         Type shellLinkType = Type.GetTypeFromCLSID(ShellLinkClassId)
             ?? throw new InvalidOperationException("Windows 셸 바로가기 COM 형식을 찾을 수 없습니다.");
@@ -205,13 +294,15 @@ internal sealed class DesktopAdministratorShortcut : IAdministratorShortcutServi
             instance = Activator.CreateInstance(shellLinkType)
                 ?? throw new InvalidOperationException("Windows 셸 바로가기를 만들 수 없습니다.");
             var link = (IShellLinkW)instance;
-            link.SetPath(target);
-            link.SetWorkingDirectory(Path.GetDirectoryName(target) ?? string.Empty);
-            link.SetDescription("NKExplorer (관리자)");
-            link.SetIconLocation(target, 0);
+            link.SetPath(spec.ExecutablePath);
+            link.SetArguments(RunTaskArgument);
+            link.SetWorkingDirectory(spec.WorkingDirectory);
+            link.SetDescription(Description);
+            link.SetIconLocation(spec.ExecutablePath, 0);
             var dataList = (IShellLinkDataList)instance;
             dataList.GetFlags(out uint flags);
-            dataList.SetFlags(flags | SldfRunAsUser);
+            // The task itself runs elevated; the shortcut must not request UAC.
+            dataList.SetFlags(flags & ~SldfRunAsUser);
             ((IPersistFile)instance).Save(path, true);
         }
         finally
@@ -220,26 +311,39 @@ internal sealed class DesktopAdministratorShortcut : IAdministratorShortcutServi
         }
     }
 
-    private static string? ReadTarget(string path)
+    private static ShortcutInfo ReadShortcut(string path)
     {
         Type shellLinkType = Type.GetTypeFromCLSID(ShellLinkClassId)
             ?? throw new InvalidOperationException("Windows 셸 바로가기 COM 형식을 찾을 수 없습니다.");
         object? instance = null;
         try
         {
-            instance = Activator.CreateInstance(shellLinkType);
-            if (instance is null) return null;
+            instance = Activator.CreateInstance(shellLinkType)
+                ?? throw new InvalidOperationException("Windows 셸 바로가기를 읽을 수 없습니다.");
             ((IPersistFile)instance).Load(path, 0);
-            var buffer = new StringBuilder(1024);
-            ((IShellLinkW)instance).GetPath(buffer, buffer.Capacity, IntPtr.Zero, 0);
-            string target = buffer.ToString();
-            return target.Length == 0 ? null : target;
+            var link = (IShellLinkW)instance;
+            var target = new StringBuilder(1024);
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+            var arguments = new StringBuilder(1024);
+            link.GetArguments(arguments, arguments.Capacity);
+            var workingDirectory = new StringBuilder(1024);
+            link.GetWorkingDirectory(workingDirectory, workingDirectory.Capacity);
+            var description = new StringBuilder(1024);
+            link.GetDescription(description, description.Capacity);
+            var iconPath = new StringBuilder(1024);
+            link.GetIconLocation(iconPath, iconPath.Capacity, out int iconIndex);
+            ((IShellLinkDataList)instance).GetFlags(out uint flags);
+            return new ShortcutInfo(target.ToString(), arguments.ToString(), workingDirectory.ToString(),
+                description.ToString(), iconPath.ToString(), iconIndex, (flags & SldfRunAsUser) != 0);
         }
         finally
         {
             if (instance is not null) Marshal.FinalReleaseComObject(instance);
         }
     }
+
+    internal sealed record ShortcutInfo(string TargetPath, string Arguments, string WorkingDirectory,
+        string Description, string IconPath, int IconIndex, bool RunAsAdmin);
 
     private static readonly Guid ShellLinkClassId = new("00021401-0000-0000-C000-000000000046");
 

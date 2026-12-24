@@ -70,11 +70,7 @@
             </Button>
             <Button x:Name="Split3Button" Classes="icon splitChoice" Tag="3" Click="OnSplitClick"
                     ToolTip.Tip="3분할" AutomationProperties.Name="3분할" Width="30" Height="28">
-              <Path Data="M4 4h7v16H4ZM13 4h7v7h-7ZM13 13h7v7h-7Z" />
-            </Button>
-            <Button x:Name="Split4Button" Classes="icon splitChoice" Tag="4" Click="OnSplitClick"
-                    ToolTip.Tip="4분할" AutomationProperties.Name="4분할" Width="30" Height="28">
-              <Path Data="M4 4h7v7H4ZM13 4h7v7h-7ZM4 13h7v7H4ZM13 13h7v7h-7Z" />
+              <Path Data="M4 4h4v16H4ZM10 4h4v16h-4ZM16 4h4v16h-4Z" />
             </Button>
           </StackPanel>
           <Button Grid.Column="2" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"

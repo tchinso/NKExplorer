@@ -9,10 +9,32 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        // Setup maintenance, shortcut creation and task launch run before any
+        // settings file is read or any Avalonia window exists.
+        if (TryHandleAdministratorCommand(args, out int commandExit))
+        {
+            Environment.ExitCode = commandExit;
+            return;
+        }
+        if (AdministratorCommand.IsScheduledAdmin(args))
+        {
+            if (!AdministratorCommand.CanRunScheduledAdmin(args, out int scheduledExit))
+            {
+                Environment.ExitCode = scheduledExit;
+                return;
+            }
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime([]);
+            return;
+        }
+
         StartupDecision startup = PrepareStartup(args);
         if (!startup.ShouldContinue) return;
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(startup.Arguments);
     }
+
+    /// <summary>Handles an exact internal command; returns false for normal launches.</summary>
+    internal static bool TryHandleAdministratorCommand(string[] args, out int exitCode) =>
+        AdministratorCommand.TryHandle(args, out exitCode);
 
     /// <summary>
     /// Reads the persisted preference before any window exists so "always run as

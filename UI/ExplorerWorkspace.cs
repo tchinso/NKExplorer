@@ -1,18 +1,18 @@
+using NKExplorer.Configuration;
+
 namespace NKExplorer.UI;
 
 /// <summary>
-/// One tab's split layout: up to four independently navigating ExplorerTabs and
-/// the index of the active pane. Layouts are 1, 2 (left/right), 3 (full-height
-/// left plus right top/bottom) and 4 (2x2, row-major).
+/// One tab's split layout: up to three independently navigating ExplorerTabs
+/// shown as vertical columns, plus the index of the active pane.
 /// </summary>
 internal sealed class ExplorerWorkspace : IDisposable
 {
-    public const int MaxPanes = 4;
+    public const int MaxPanes = TabLayoutSettings.MaxPanes;
 
     private readonly Func<ExplorerTab> createPane;
     private readonly List<ExplorerTab> panes = [];
     private int activePaneIndex;
-    private int lastRightPaneIndex = 1;
 
     internal ExplorerWorkspace(Func<ExplorerTab> createPane)
     {
@@ -42,7 +42,6 @@ internal sealed class ExplorerWorkspace : IDisposable
     {
         if (index < 0 || index >= panes.Count || index == activePaneIndex) return;
         activePaneIndex = index;
-        if (panes.Count == 3 && index is 1 or 2) lastRightPaneIndex = index;
         Changed?.Invoke();
     }
 
@@ -90,7 +89,6 @@ internal sealed class ExplorerWorkspace : IDisposable
             activePaneIndex = Math.Clamp(panes.IndexOf(active), 0, panes.Count - 1);
         }
 
-        lastRightPaneIndex = Math.Clamp(lastRightPaneIndex, 1, Math.Max(1, panes.Count - 1));
         Changed?.Invoke();
     }
 
@@ -101,59 +99,38 @@ internal sealed class ExplorerWorkspace : IDisposable
     /// </summary>
     internal void Restore(IReadOnlyList<string> paths, int activeIndex)
     {
-        var valid = paths.Where(path => !string.IsNullOrWhiteSpace(path)).Take(MaxPanes).ToList();
-        if (valid.Count == 0) return;
-        panes[0].SetPendingPath(valid[0]);
-        for (int index = 1; index < valid.Count; index++)
+        TabLayoutSettings? layout = TabLayoutSettings.Normalize(new TabLayoutSettings
+        {
+            Paths = paths.ToList(),
+            ActivePaneIndex = activeIndex
+        });
+        if (layout is null) return;
+        panes[0].SetPendingPath(layout.Paths[0]);
+        for (int index = 1; index < layout.Paths.Count; index++)
         {
             ExplorerTab pane = createPane();
-            pane.SetPendingPath(valid[index]);
+            pane.SetPendingPath(layout.Paths[index]);
             panes.Add(pane);
             PaneAdded?.Invoke(pane);
         }
-        activePaneIndex = Math.Clamp(activeIndex, 0, panes.Count - 1);
+        activePaneIndex = Math.Clamp(layout.ActivePaneIndex, 0, panes.Count - 1);
         Changed?.Invoke();
     }
 
     /// <summary>
     /// The pane that "open in the left/right view" targets for the given source
-    /// pane. Returns null when the workspace has a single view.
+    /// pane: the leftmost or rightmost column. Returns null for a single view or
+    /// a pane that is no longer part of this workspace.
     /// </summary>
     internal ExplorerTab? TargetForOpen(bool openInLeft, ExplorerTab source)
     {
-        int sourceIndex = panes.IndexOf(source);
-        if (sourceIndex < 0 || panes.Count <= 1) return null;
-        if (panes.Count == 2) return panes[openInLeft ? 0 : 1];
-        if (panes.Count == 4)
-        {
-            int row = sourceIndex / 2;
-            return panes[row * 2 + (openInLeft ? 0 : 1)];
-        }
-        // 3 panes: index 0 is the full-height left view, 1 and 2 are the right column.
-        if (sourceIndex == 0)
-        {
-            if (openInLeft) return source;
-            int target = lastRightPaneIndex is 1 or 2 ? lastRightPaneIndex : 1;
-            return panes[Math.Min(target, panes.Count - 1)];
-        }
-        return openInLeft ? panes[0] : source;
+        if (panes.Count <= 1 || !panes.Contains(source)) return null;
+        return openInLeft ? panes[0] : panes[^1];
     }
 
-    /// <summary>Layout position of a pane for 2/3/4-pane hosts: row-major logical slot.</summary>
+    /// <summary>Layout position of a pane: every pane occupies one full-height column.</summary>
     internal static (int Row, int Column, int RowSpan, int ColumnSpan) SlotOf(int paneCount, int index) =>
-        (paneCount, index) switch
-        {
-            (2, 0) => (0, 0, 1, 1),
-            (2, 1) => (0, 2, 1, 1),
-            (3, 0) => (0, 0, 3, 1),
-            (3, 1) => (0, 2, 1, 1),
-            (3, 2) => (2, 2, 1, 1),
-            (4, 0) => (0, 0, 1, 1),
-            (4, 1) => (0, 2, 1, 1),
-            (4, 2) => (2, 0, 1, 1),
-            (4, 3) => (2, 2, 1, 1),
-            _ => (0, 0, 1, 1)
-        };
+        (0, Math.Clamp(index, 0, Math.Max(0, paneCount - 1)) * 2, 1, 1);
 
     public void Dispose()
     {
