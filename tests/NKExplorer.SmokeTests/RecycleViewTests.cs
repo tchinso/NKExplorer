@@ -90,20 +90,28 @@ internal static class RecycleViewTests
 
         File.WriteAllText(path, "new item");
         await tab.ReloadAsync();
+        EntryPreview renamedPreview = tab.Preview.AllEntries.Single();
+        int renameNotifications = 0;
+        renamedPreview.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(EntryPreview.CanUndoRename)) renameNotifications++;
+        };
+        Check(!renamedPreview.CanUndoRename, "An unchanged item was marked as rename-undoable.");
         tab.RememberRename(Path.Combine(root, "이전.txt"), path);
         tab.SelectAll();
-        Check(tab.CanUndoRenameSelection && tab.SelectedRenamedEntries().Single().PreviousPath.EndsWith("이전.txt"),
+        Check(renamedPreview.CanUndoRename && renameNotifications > 0 && tab.CanUndoRenameSelection &&
+            tab.SelectedRenamedEntries().Single().PreviousPath.EndsWith("이전.txt"),
             "The previous name was not available for the renamed selection.");
         string previousPath = Path.Combine(root, "이전.txt");
         File.WriteAllText(previousPath, "conflict");
-        Check(!tab.CanUndoRenameSelection && tab.SelectedRenamedEntries().Count == 0,
+        Check(!renamedPreview.CanUndoRename && !tab.CanUndoRenameSelection && tab.SelectedRenamedEntries().Count == 0,
             "Rename undo remained available when the old name was occupied.");
         File.Delete(previousPath);
-        Check(tab.CanUndoRenameSelection, "Rename undo did not return when the conflict was removed.");
+        Check(renamedPreview.CanUndoRename && tab.CanUndoRenameSelection, "Rename undo did not return when the conflict was removed.");
         tab.RememberRename(path.ToUpperInvariant(), path);
         Check(tab.CanUndoRenameSelection, "A case-only rename could not be undone.");
         tab.ForgetRename(path);
-        Check(!tab.CanUndoRenameSelection, "A completed rename undo kept its previous-name entry.");
+        Check(!renamedPreview.CanUndoRename && !tab.CanUndoRenameSelection, "A completed rename undo kept its previous-name entry.");
 
         string secondPath = Path.Combine(root, "second.txt");
         File.WriteAllText(secondPath, "second");
@@ -116,5 +124,6 @@ internal static class RecycleViewTests
             tab.SelectedRenamedEntries()[0].Entry.FullPath == secondPath,
             "A mixed selection did not retain only rename operations that can succeed.");
 
+        await RenameDialogTests.RunAsync(sandbox);
     }
 }

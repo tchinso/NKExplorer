@@ -18,19 +18,21 @@ internal sealed class PreviewEntryList : IList<EntryPreview>, IReadOnlyList<Entr
     private readonly Func<string, long?>? folderSize;
     private readonly Func<string, bool>? isRecentFolder;
     private readonly Func<string, bool>? isDeleted;
+    private readonly Func<string, bool>? canUndoRename;
     private readonly int generation;
     private readonly EntryPreview?[][] pages;
     private int createdCount;
 
     internal PreviewEntryList(IReadOnlyList<FileEntry> entries, PreviewImageCache cache,
         Func<string, long?>? folderSize, Func<string, bool>? isRecentFolder, int generation,
-        Func<string, bool>? isDeleted = null)
+        Func<string, bool>? isDeleted = null, Func<string, bool>? canUndoRename = null)
     {
         this.entries = entries ?? throw new ArgumentNullException(nameof(entries));
         this.cache = cache ?? throw new ArgumentNullException(nameof(cache));
         this.folderSize = folderSize;
         this.isRecentFolder = isRecentFolder;
         this.isDeleted = isDeleted;
+        this.canUndoRename = canUndoRename;
         this.generation = generation;
         pages = new EntryPreview?[(entries.Count + PageSize - 1) / PageSize][];
     }
@@ -66,7 +68,7 @@ internal sealed class PreviewEntryList : IList<EntryPreview>, IReadOnlyList<Entr
             entry.IsDirectory ? folderSize?.Invoke(entry.FullPath) : null,
             generation, index,
             entry.IsDirectory && isRecentFolder?.Invoke(entry.FullPath) == true,
-            isDeleted?.Invoke(entry.FullPath) == true);
+            isDeleted?.Invoke(entry.FullPath) == true, canUndoRename);
         page[index % PageSize] = preview;
         createdCount++;
         return preview;

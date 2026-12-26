@@ -315,6 +315,21 @@ internal static class SplitViewTests
             ExplorerWorkspace extra = await window.AddTabAsync(dirB);
             Check(window.Workspaces.Count == 2 && ReferenceEquals(window.ActiveWorkspace, extra),
                 "Adding a tab did not activate the new workspace.");
+
+            // The add button stays next to the last tab, even after overflow.
+            StackPanel tabStrip = window.FindControl<StackPanel>("TabStrip")!;
+            Button newTab = window.FindControl<Button>("NewTabButton")!;
+            ScrollViewer tabScroll = window.FindControl<ScrollViewer>("TabScrollViewer")!;
+            Check(tabStrip.Parent is StackPanel tabRow && tabRow.Children.Count == 2 &&
+                ReferenceEquals(tabRow.Children[0], tabStrip) && ReferenceEquals(tabRow.Children[1], newTab),
+                "The new-tab button is not immediately after the tab strip.");
+            var overflowTabs = new List<ExplorerWorkspace>();
+            for (int index = 0; index < 10; index++) overflowTabs.Add(await window.AddTabAsync(dirB));
+            await WaitUntil(() => tabScroll.Extent.Width > tabScroll.Viewport.Width &&
+                tabScroll.Offset.X > 0 && newTab.Bounds.Right <= tabScroll.Offset.X + tabScroll.Viewport.Width + 1,
+                "The new-tab button did not remain visible after the tab strip overflowed.");
+            foreach (ExplorerWorkspace overflowTab in overflowTabs) await window.CloseWorkspaceAsync(overflowTab);
+
             await window.ActivateWorkspaceAsync(first);
             ExplorerTab activeBefore = window.ActiveTab!;
             await window.CloseWorkspaceAsync(extra);

@@ -14,6 +14,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
 {
     private readonly PreviewImageCache cache;
     private readonly long? folderSize;
+    private readonly Func<string, bool>? canUndoRename;
     private Geometry? geometry;
     private IBrush? brush;
     // The cache owns the decoded bitmap; a row keeps only a weak reference so a
@@ -30,7 +31,8 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     private int metadataRequested;
 
     internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null,
-        int generation = 0, int index = -1, bool recentFolder = false, bool deleted = false)
+        int generation = 0, int index = -1, bool recentFolder = false, bool deleted = false,
+        Func<string, bool>? canUndoRename = null)
     {
         Entry = entry;
         this.cache = cache;
@@ -39,6 +41,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         Index = index;
         isRecentFolder = recentFolder;
         IsDeleted = deleted;
+        this.canUndoRename = canUndoRename;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -47,6 +50,9 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     public string Name => Entry.Name;
     public string FullPath => Entry.FullPath;
     public bool IsDeleted { get; }
+    /// <summary>Uses the same availability check as the rename-undo command.</summary>
+    public bool CanUndoRename => !IsDeleted && canUndoRename?.Invoke(FullPath) == true;
+    internal void RefreshRenameUndoAvailability() => Raise(nameof(CanUndoRename));
     internal int Generation { get; }
     internal int Index { get; }
     public string TypeText => typeText ??= Formatting.TypeName(Entry);
@@ -100,10 +106,10 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     {
         get
         {
-            string size = Entry.IsDirectory ? SizeText : string.Empty;
-            if (size.Length == 0) return Resolution.Length == 0 ? Duration : Duration.Length == 0 ? Resolution : Resolution + " · " + Duration;
-            if (Resolution.Length == 0) return Duration.Length == 0 ? size : size + " · " + Duration;
-            return Duration.Length == 0 ? size + " · " + Resolution : size + " · " + Resolution + " · " + Duration;
+            string size = SizeText;
+            string playback = Duration;
+            if (playback.Length == 0) return size;
+            return size.Length == 0 ? playback : playback + " · " + size;
         }
     }
 

@@ -18,7 +18,8 @@ internal static class PreferencesTests
         UserSettings defaults = new SettingsStore(directory).Load();
         Check(defaults.LastLocation == @"C:\old", "An existing setting was lost while loading defaults.");
         Check(!defaults.AlwaysRunAsAdministrator && defaults.EnableLongPaths && !defaults.SingleClickOpen &&
-            !defaults.DoubleClickBackgroundUp, "New general preference defaults changed.");
+            !defaults.SingleClickDoubleClickProperties && !defaults.DoubleClickBackgroundUp,
+            "New general preference defaults changed.");
         Check(defaults.PreviewCacheSizeMB == 256 && defaults.HighlightRecentFolders && !defaults.SaveRecentOnExit &&
             defaults.RecentLimit == 20, "New recent/cache preference defaults changed.");
         Check(defaults.FontFamilyName is null && defaults.FontSize == 13 && !defaults.BoldFont,
@@ -33,6 +34,10 @@ internal static class PreferencesTests
 
         // Bounds are clamped, colors validated, and null collections recovered.
         var store = new SettingsStore(directory);
+        store.Save(new UserSettings { SingleClickOpen = true, SingleClickDoubleClickProperties = true });
+        UserSettings clickSettings = store.Load();
+        Check(clickSettings.SingleClickOpen && clickSettings.SingleClickDoubleClickProperties,
+            "The single-click double-click action did not survive a settings round-trip.");
         store.Save(new UserSettings
         {
             PreviewCacheSizeMB = 1,

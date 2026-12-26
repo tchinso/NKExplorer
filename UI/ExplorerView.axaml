@@ -22,6 +22,7 @@
                      Text="{Binding Name}"
                      Classes="fileName"
                      Classes.deleted="{Binding IsDeleted}"
+                     Classes.renameUndo="{Binding CanUndoRename}"
                      ToolTip.Tip="{Binding FullPath}"
                      VerticalAlignment="Center"
                      TextTrimming="CharacterEllipsis" />
@@ -54,6 +55,7 @@
           <TextBlock Text="{Binding Name}"
                      Classes="tileName"
                      Classes.deleted="{Binding IsDeleted}"
+                     Classes.renameUndo="{Binding CanUndoRename}"
                      TextWrapping="Wrap"
                      MaxLines="2"
                      TextTrimming="CharacterEllipsis"

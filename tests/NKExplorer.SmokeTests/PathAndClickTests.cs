@@ -6,10 +6,13 @@ using Avalonia.VisualTree;
 using NKExplorer.Configuration;
 using NKExplorer.Core;
 using NKExplorer.FileOperations;
+using NKExplorer.Shell;
 using NKExplorer.UI;
 using static NKExplorer.SmokeTests.Program;
 using Color = Avalonia.Media.Color;
 using Button = Avalonia.Controls.Button;
+using CheckBox = Avalonia.Controls.CheckBox;
+using ComboBox = Avalonia.Controls.ComboBox;
 
 namespace NKExplorer.SmokeTests;
 
@@ -144,13 +147,56 @@ internal static class PathAndClickTests
                 "The reserved single-click open did not fire exactly once.");
 
             view.ScheduleOpenForTests(preview);
-            Check(view.RenameFromSecondPressForTests(preview), "The second press did not reserve a rename.");
+            Check(view.ActionFromSecondPressForTests(preview), "The second press did not reserve a rename.");
             Check(activations == 1 && commands == 1 && lastCommand == ExplorerKeyCommand.Rename &&
                 !view.HasPendingSingleClickOpen, "A double click did not become one rename and cancel the open.");
-            Check(!view.RenameFromSecondPressForTests(preview) && commands == 1,
+            Check(!view.ActionFromSecondPressForTests(preview) && commands == 1,
                 "The second press issued a duplicate rename.");
             view.CompletePendingOpenForTests();
             Check(activations == 1, "The cancelled open fired after the rename.");
+
+            foreach (bool tiles in new[] { false, true })
+            {
+                view.SetTileView(tiles);
+                view.ApplyClickSettings(true, true, propertiesOnDoubleClick: true);
+                view.ScheduleOpenForTests(preview);
+                Check(view.ActionFromSecondPressForTests(preview) && lastCommand == ExplorerKeyCommand.Properties &&
+                    !view.HasPendingSingleClickOpen, "The configured double-click action did not request properties.");
+                view.CompletePendingOpenForTests();
+                Check(activations == 1, "A double-click for properties also opened the item.");
+            }
+
+            string? requestedPath = null;
+            IntPtr requestedOwner = IntPtr.Zero;
+            ApartmentState workerApartment = ApartmentState.Unknown;
+            await WindowsProperties.ShowAsync(entry.FullPath, new IntPtr(123), (path, owner) =>
+            {
+                requestedPath = path;
+                requestedOwner = owner;
+                workerApartment = Thread.CurrentThread.GetApartmentState();
+            });
+            Check(requestedPath == entry.FullPath && requestedOwner == new IntPtr(123) && workerApartment == ApartmentState.STA,
+                "Properties were not requested for the clicked item on a shell STA worker.");
+
+            var settingsDialog = new SettingsWindow(new UserSettings { SingleClickDoubleClickProperties = true });
+            try
+            {
+                settingsDialog.Show();
+                Dispatcher.UIThread.RunJobs();
+                var actionBox = settingsDialog.FindControl<ComboBox>("SingleClickActionBox")!;
+                var actionPanel = settingsDialog.FindControl<StackPanel>("SingleClickActionPanel")!;
+                var singleClickBox = settingsDialog.FindControl<CheckBox>("SingleClickBox")!;
+                Check(actionBox.SelectedIndex == 1 && !actionPanel.IsEnabled &&
+                    settingsDialog.BuildResult().SingleClickDoubleClickProperties,
+                    "The saved double-click action was not preserved while single-click mode was disabled.");
+                singleClickBox.IsChecked = true;
+                Dispatcher.UIThread.RunJobs();
+                Check(actionPanel.IsEnabled, "The double-click action did not become available with single-click mode.");
+                actionBox.SelectedIndex = 0;
+                Check(!settingsDialog.BuildResult().SingleClickDoubleClickProperties,
+                    "The selected rename action was not saved in the dialog result.");
+            }
+            finally { settingsDialog.Close(); }
 
             view.ScheduleOpenForTests(preview);
             view.ApplyClickSettings(false, true);

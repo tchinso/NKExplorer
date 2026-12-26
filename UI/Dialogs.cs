@@ -86,12 +86,25 @@ internal static class Dialogs
         return (dialog, ok, cancel);
     }
 
-    /// <summary>Asks for a single line of text; returns null when cancelled.</summary>
-    public static async Task<string?> PromptAsync(Window owner, string title, string initialValue)
+    /// <summary>Prompts for a file or folder name, preserving file extensions by default.</summary>
+    public static async Task<string?> PromptRenameAsync(Window owner, string initialValue, bool isDirectory)
+    {
+        (Window dialog, TextBox input, _, _, _) = BuildRenamePrompt(owner, initialValue, isDirectory);
+        dialog.Opened += (_, _) =>
+        {
+            input.Focus();
+            input.SelectAll();
+        };
+        string? result = await dialog.ShowDialog<string?>(owner);
+        return string.IsNullOrEmpty(result) ? null : result;
+    }
+
+    internal static (Window Dialog, TextBox Input, CheckBox IncludeExtension, Button Ok, Button Cancel)
+        BuildRenamePrompt(Window owner, string initialValue, bool isDirectory)
     {
         var dialog = new Window
         {
-            Title = title,
+            Title = "이름 바꾸기",
             Icon = owner.Icon,
             Width = 460,
             SizeToContent = SizeToContent.Height,
@@ -99,7 +112,15 @@ internal static class Dialogs
             CanResize = false,
             ShowInTaskbar = false
         };
-        var input = new TextBox { Text = initialValue, Margin = new Thickness(20, 20, 20, 8) };
+        string extension = isDirectory ? string.Empty : FileExtension(initialValue);
+        var input = new TextBox { Text = initialValue[..(initialValue.Length - extension.Length)], Margin = new Thickness(20, 20, 20, 8) };
+        var includeExtension = new CheckBox
+        {
+            Content = "파일 확장자 포함",
+            IsChecked = false,
+            IsVisible = !isDirectory,
+            Margin = new Thickness(20, 0, 20, 0)
+        };
         var ok = new Button { Content = "확인", MinWidth = 78, IsDefault = true };
         var cancel = new Button { Content = "취소", MinWidth = 78, IsCancel = true, Margin = new Thickness(8, 0, 0, 0) };
         var buttons = new StackPanel
@@ -112,17 +133,35 @@ internal static class Dialogs
         buttons.Children.Add(cancel);
         var layout = new StackPanel();
         layout.Children.Add(input);
+        layout.Children.Add(includeExtension);
         layout.Children.Add(buttons);
         dialog.Content = layout;
 
-        ok.Click += (_, _) => dialog.Close(input.Text);
-        cancel.Click += (_, _) => dialog.Close(string.Empty);
-        dialog.Opened += (_, _) =>
+        includeExtension.IsCheckedChanged += (_, _) =>
         {
-            input.Focus();
-            input.SelectAll();
+            string value = input.Text ?? string.Empty;
+            if (includeExtension.IsChecked == true)
+                input.Text = value + extension;
+            else
+            {
+                extension = FileExtension(value);
+                input.Text = value[..(value.Length - extension.Length)];
+            }
         };
-        string? result = await dialog.ShowDialog<string?>(owner);
-        return string.IsNullOrEmpty(result) ? null : result;
+        ok.Click += (_, _) =>
+        {
+            string value = input.Text ?? string.Empty;
+            // Keep a blank base name blank so normal validation rejects it.
+            dialog.Close(includeExtension.IsChecked == true || string.IsNullOrWhiteSpace(value) ? value : value + extension);
+        };
+        cancel.Click += (_, _) => dialog.Close(string.Empty);
+        return (dialog, input, includeExtension, ok, cancel);
+    }
+
+    // A single leading dot is part of a dotfile's name, not an extension.
+    private static string FileExtension(string value)
+    {
+        int dot = value.LastIndexOf('.');
+        return dot > 0 ? value[dot..] : string.Empty;
     }
 }

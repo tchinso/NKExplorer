@@ -31,6 +31,9 @@ public sealed class UserSettings
 
     public bool SingleClickOpen { get; set; }
 
+    /// <summary>In single-click mode, use double-click for properties instead of rename.</summary>
+    public bool SingleClickDoubleClickProperties { get; set; }
+
     public bool DoubleClickBackgroundUp { get; set; }
 
     public int PreviewCacheSizeMB { get; set; } = 256;

@@ -177,7 +177,10 @@ public sealed partial class MainWindow : Window
         ExplorerWorkspace workspace = CreateWorkspace();
         workspaces.Add(workspace);
         await ActivateWorkspaceAsync(workspace);
+        // Keep the add button reachable when the tab strip overflows.
+        Dispatcher.UIThread.Post(() => NewTabButton.BringIntoView(), DispatcherPriority.Loaded);
         await workspace.ActivePane.NavigateAsync(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        Dispatcher.UIThread.Post(() => NewTabButton.BringIntoView(), DispatcherPriority.Loaded);
         return workspace;
     }
 
@@ -188,7 +191,8 @@ public sealed partial class MainWindow : Window
             RenderScale, indexCache, path => settings.HighlightRecentFolders && recentDirectories.Contains(path),
             settings.EnableLongPaths, imageStore);
         if (settings.UseTileView) tab.SetTileView(true);
-        tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
+        tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp,
+            settings.SingleClickDoubleClickProperties);
         tab.SetTileSize(settings.TileSize, settings.TileItemSpacing);
         tab.StateChanged += OnTabStateChanged;
         tab.LocationChanged += OnTabLocationChanged;
@@ -206,6 +210,7 @@ public sealed partial class MainWindow : Window
             {
                 case ExplorerKeyCommand.Delete: await DeleteAsync(); break;
                 case ExplorerKeyCommand.Rename: await RenameAsync(); break;
+                case ExplorerKeyCommand.Properties: await ShowPropertiesAsync(source); break;
                 case ExplorerKeyCommand.Up: await GoUpAsync(); break;
             }
         };
@@ -862,6 +867,16 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task ShowPropertiesAsync(ExplorerTab tab)
+    {
+        IReadOnlyList<FileEntry> selected = tab.SelectedLiveEntries();
+        if (selected.Count != 1) return;
+        try { await WindowsProperties.ShowAsync(selected[0].FullPath, Handle); }
+        catch (Exception exception) when (exception is Win32Exception or COMException or
+            InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
+        { ShowError("속성을 열 수 없습니다.", exception); }
+    }
+
     private async Task GoUpAsync()
     {
         ExplorerTab? tab = ActiveTab;
@@ -961,7 +976,7 @@ public sealed partial class MainWindow : Window
         if (selected?.Count != 1) return;
         FileEntry entry = selected[0];
         int location = tab!.LocationVersion;
-        string? name = await Dialogs.PromptAsync(this, "이름 바꾸기", entry.Name);
+        string? name = await Dialogs.PromptRenameAsync(this, entry.Name, entry.IsDirectory);
         if (tab is not { IsDisposed: false } || tab.LocationVersion != location ||
             !tab.SelectedLiveEntries().Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))) return;
         if (name is null || name == entry.Name) return;
@@ -1201,6 +1216,7 @@ public sealed partial class MainWindow : Window
         to.AlwaysRunAsAdministrator = from.AlwaysRunAsAdministrator;
         to.EnableLongPaths = from.EnableLongPaths;
         to.SingleClickOpen = from.SingleClickOpen;
+        to.SingleClickDoubleClickProperties = from.SingleClickDoubleClickProperties;
         to.DoubleClickBackgroundUp = from.DoubleClickBackgroundUp;
         to.PreviewCacheSizeMB = from.PreviewCacheSizeMB;
         to.HighlightRecentFolders = from.HighlightRecentFolders;
@@ -1237,7 +1253,8 @@ public sealed partial class MainWindow : Window
             tab.SetTileView(settings.UseTileView);
             await tab.SetShowHiddenAsync(settings.ShowHiddenFiles);
             tab.RefreshRecentHighlights();
-            tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp);
+            tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp,
+                settings.SingleClickDoubleClickProperties);
             tab.SetTileSize(settings.TileSize, settings.TileItemSpacing);
         }
         foreach (ExplorerWorkspace workspace in workspaces.ToArray()) workspace.Host?.Refresh();

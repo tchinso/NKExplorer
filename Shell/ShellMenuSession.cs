@@ -217,16 +217,7 @@ internal sealed class ShellMenuSession : IDisposable
         if (selection is { Length: 1 } &&
             string.Equals(GetVerb(command), "properties", StringComparison.OrdinalIgnoreCase))
         {
-            var properties = new NativeShell.ShellExecuteInfo
-            {
-                Size = (uint)Marshal.SizeOf<NativeShell.ShellExecuteInfo>(),
-                Mask = 0x0000000C | 0x00000100, // INVOKEIDLIST | NOASYNC
-                Window = owner,
-                Verb = "properties",
-                File = selection[0],
-                Show = 1
-            };
-            if (!NativeShell.ShellExecuteEx(ref properties)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            WindowsProperties.Show(selection[0], owner);
             return;
         }
         var info = new NativeShell.InvokeCommandInfo

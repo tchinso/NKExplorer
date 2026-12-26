@@ -55,9 +55,15 @@
           </Menu>
         </Grid>
 
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" Margin="8,0,8,0">
-          <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="{DynamicResource TabBarHeight}">
-            <StackPanel x:Name="TabStrip" Orientation="Horizontal" />
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto" Margin="8,0,8,0">
+          <ScrollViewer x:Name="TabScrollViewer" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" MaxHeight="{DynamicResource TabBarHeight}">
+            <StackPanel Orientation="Horizontal">
+              <StackPanel x:Name="TabStrip" Orientation="Horizontal" />
+              <Button x:Name="NewTabButton" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"
+                      Width="28" Height="28" Margin="2,4,0,0">
+                <Path Data="M12 5v14M5 12h14" StrokeThickness="1.8" StrokeLineCap="Round" />
+              </Button>
+            </StackPanel>
           </ScrollViewer>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="0" Margin="6,4,4,0" VerticalAlignment="Center">
             <Button x:Name="Split1Button" Classes="icon splitChoice" Tag="1" Click="OnSplitClick"
@@ -73,10 +79,6 @@
               <Path Data="M4 4h4v16H4ZM10 4h4v16h-4ZM16 4h4v16h-4Z" />
             </Button>
           </StackPanel>
-          <Button Grid.Column="2" Classes="icon" Click="OnNewTab" ToolTip.Tip="새 탭 (Ctrl+T)" AutomationProperties.Name="새 탭"
-                  Width="28" Height="28" Margin="6,4,0,0">
-            <Path Data="M12 5v14M5 12h14" StrokeThickness="1.8" StrokeLineCap="Round" />
-          </Button>
         </Grid>
       </Grid>
     </Border>

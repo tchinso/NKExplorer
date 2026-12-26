@@ -41,6 +41,7 @@ public sealed partial class ExplorerView : UserControl
     private bool syncingSelection;
     private int lastRowCount = -1;
     private bool singleClickOpen;
+    private bool singleClickDoubleClickProperties;
     private bool doubleClickBackgroundUp;
     private readonly DispatcherTimer singleClickTimer = new();
     private EntryPreview? pendingOpenPreview;
@@ -143,7 +144,7 @@ public sealed partial class ExplorerView : UserControl
         grid.Tag = visibleColumns;
     }
 
-    /// <summary>How long a single click waits to tell an open from the first half of a rename double-click.</summary>
+    /// <summary>How long a single click waits to tell an open from a double-click command.</summary>
     internal TimeSpan SingleClickDelay { get; set; } = TimeSpan.FromMilliseconds(GetDoubleClickTime());
 
     internal bool SingleClickOpenActive => singleClickOpen;
@@ -153,10 +154,12 @@ public sealed partial class ExplorerView : UserControl
     internal bool HasPendingSingleClickOpen => pendingOpenPreview is not null;
 
     /// <summary>Applies the click preferences shared by details and tile views.</summary>
-    internal void ApplyClickSettings(bool openOnSingleClick, bool upOnBackgroundDoubleClick)
+    internal void ApplyClickSettings(bool openOnSingleClick, bool upOnBackgroundDoubleClick,
+        bool propertiesOnDoubleClick = false)
     {
         singleClickOpen = openOnSingleClick;
         doubleClickBackgroundUp = upOnBackgroundDoubleClick;
+        singleClickDoubleClickProperties = propertiesOnDoubleClick;
         if (!singleClickOpen) CancelPendingOpen();
     }
 
@@ -494,10 +497,10 @@ public sealed partial class ExplorerView : UserControl
 
         if (!point.Properties.IsLeftButtonPressed) return;
         EntryPreview? pressed = PreviewAt(e.Source as Visual);
-        if (pressed is not null && TryBeginSingleClickRename(pressed))
+        if (pressed is not null && TryBeginSingleClickDoubleClickAction(pressed))
         {
             // The second press of a double click cancels the reserved open and
-            // turns the gesture into one rename command.
+            // turns the gesture into the configured command.
             e.Handled = true;
             return;
         }
@@ -585,24 +588,25 @@ public sealed partial class ExplorerView : UserControl
         singleClickTimer.Start();
     }
 
-    /// <summary>Consumes a reserved single-click open as one rename, if it is for this item.</summary>
-    private bool TryBeginSingleClickRename(EntryPreview pressed)
+    /// <summary>Consumes a reserved single-click open as the configured command for that item.</summary>
+    private bool TryBeginSingleClickDoubleClickAction(EntryPreview pressed)
     {
         if (!singleClickOpen || !ReferenceEquals(pendingOpenPreview, pressed)) return false;
         CancelPendingOpen();
         dragStart = null;
         lastPress = null;
         pressedPreview = null;
-        if (!IsSelected(pressed))
+        if (!IsSelected(pressed) || SelectedCount != 1)
         {
             SelectSingle(pressed);
             SelectionChanged?.Invoke(this, EventArgs.Empty);
         }
-        CommandRequested?.Invoke(this, ExplorerKeyCommand.Rename);
+        CommandRequested?.Invoke(this, singleClickDoubleClickProperties
+            ? ExplorerKeyCommand.Properties : ExplorerKeyCommand.Rename);
         return true;
     }
 
-    internal bool RenameFromSecondPressForTests(EntryPreview preview) => TryBeginSingleClickRename(preview);
+    internal bool ActionFromSecondPressForTests(EntryPreview preview) => TryBeginSingleClickDoubleClickAction(preview);
 
     private void CancelPendingOpen()
     {
@@ -631,7 +635,7 @@ public sealed partial class ExplorerView : UserControl
             }
             return;
         }
-        // In single-click mode the second press already requested a rename.
+        // In single-click mode the second press already requested the configured command.
         if (singleClickOpen) { e.Handled = true; return; }
         // A row that already disappeared must never open the previous folder.
         if (!entries.Contains(target)) return;
@@ -911,5 +915,6 @@ public enum ExplorerKeyCommand
 {
     Delete,
     Rename,
+    Properties,
     Up
 }

@@ -1477,8 +1477,30 @@ internal static class Program
                         Check(tab.IsTileView, "Tile mode did not turn on.");
                         bool tileThumbnail = await WaitForAsync(() => imageTile.Icon is not null && imageTile.HasDetail, TimeSpan.FromSeconds(20));
                         Check(tileThumbnail, "Tile mode did not load a thumbnail with details for the Unicode image.");
-                        Check(imageTile.DetailText.Contains("128 × 64", StringComparison.Ordinal),
-                            "Tile mode did not show the Unicode image resolution.");
+                        Check(imageTile.DetailText == imageTile.SizeText &&
+                            !imageTile.DetailText.Contains("128 × 64", StringComparison.Ordinal),
+                            "The image tile should show its size without its resolution.");
+
+                        using (var detailCache = new PreviewImageCache(1))
+                        {
+                            var mediaEntry = new FileEntry("sample.txt", @"C:\sample.txt", false, 2048,
+                                DateTimeOffset.UnixEpoch, FileAttributes.Normal);
+                            var mediaPreview = new EntryPreview(mediaEntry, detailCache);
+                            mediaPreview.ApplyMetadata(new MediaMetadata(1920, 1080, TimeSpan.FromSeconds(65)));
+                            Check(mediaPreview.DetailText == $"01:05 · {Formatting.Size(2048)}",
+                                "The media tile did not show duration followed by file size.");
+
+                            var plainPreview = new EntryPreview(mediaEntry with { Name = "plain.txt" }, detailCache);
+                            Check(plainPreview.DetailText == Formatting.Size(2048),
+                                "The ordinary file tile did not show its size.");
+                            var folderEntry = new FileEntry("folder", @"C:\folder", true, 0,
+                                DateTimeOffset.UnixEpoch, FileAttributes.Directory);
+                            var folderPreview = new EntryPreview(folderEntry, detailCache, folderSize: 5);
+                            Check(folderPreview.DetailText == Formatting.Size(5),
+                                "The indexed folder tile did not show its size.");
+                            Check(!new EntryPreview(folderEntry, detailCache).HasDetail,
+                                "A folder with an unknown size should not show a misleading value.");
+                        }
 
                         tab.SetTileView(false);
                         Dispatcher.UIThread.RunJobs();

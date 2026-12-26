@@ -49,6 +49,7 @@ public partial class SettingsWindow : Window
         AlwaysRunAsAdministrator = AlwaysAdminBox.IsChecked == true,
         EnableLongPaths = LongPathsBox.IsChecked == true,
         SingleClickOpen = SingleClickBox.IsChecked == true,
+        SingleClickDoubleClickProperties = SingleClickActionBox.SelectedIndex == 1,
         DoubleClickBackgroundUp = BackgroundUpBox.IsChecked == true,
         PreviewCacheSizeMB = ReadInt(CacheSizeBox, 256),
         HighlightRecentFolders = HighlightRecentBox.IsChecked == true,
@@ -75,6 +76,7 @@ public partial class SettingsWindow : Window
         AlwaysAdminBox.IsChecked = s.AlwaysRunAsAdministrator;
         LongPathsBox.IsChecked = s.EnableLongPaths;
         SingleClickBox.IsChecked = s.SingleClickOpen;
+        SingleClickActionBox.SelectedIndex = s.SingleClickDoubleClickProperties ? 1 : 0;
         BackgroundUpBox.IsChecked = s.DoubleClickBackgroundUp;
         HiddenBox.IsChecked = s.ShowHiddenFiles;
         TileBox.IsChecked = s.UseTileView;

@@ -132,14 +132,34 @@ internal sealed class ExplorerTab : IDisposable
         deletedEntries.TryGetValue(preview.FullPath, out DeletedEntry? deleted) && deleted.Token is { IsAvailable: true } &&
         !PathExists(preview.FullPath);
 
-    private bool CanUndoRename(EntryPreview preview) => !preview.IsDeleted &&
-        previousNames.TryGetValue(preview.FullPath, out string? previousPath) && PathExists(preview.FullPath) &&
-        (string.Equals(preview.FullPath, previousPath, StringComparison.OrdinalIgnoreCase) || !PathExists(previousPath));
+    private static bool CanUndoRename(EntryPreview preview) => preview.CanUndoRename;
+
+    private bool CanUndoRenamePath(string path) => previousNames.TryGetValue(path, out string? previousPath) &&
+        PathExists(path) &&
+        (string.Equals(path, previousPath, StringComparison.OrdinalIgnoreCase) || !PathExists(previousPath));
 
     private static bool PathExists(string path) => File.Exists(path) || Directory.Exists(path);
 
-    internal void RememberRename(string oldPath, string newPath) => previousNames[newPath] = oldPath;
-    internal void ForgetRename(string currentPath) => previousNames.Remove(currentPath);
+    internal void RememberRename(string oldPath, string newPath)
+    {
+        previousNames[newPath] = oldPath;
+        RefreshRenameUndoAvailability(newPath);
+    }
+
+    internal void ForgetRename(string currentPath)
+    {
+        previousNames.Remove(currentPath);
+        RefreshRenameUndoAvailability(currentPath);
+    }
+
+    private void RefreshRenameUndoAvailability(string path)
+    {
+        IEnumerable<EntryPreview> materialized = visibleEntries is PreviewEntryList lazy
+            ? lazy.CreatedPreviews : visibleEntries;
+        foreach (EntryPreview preview in materialized)
+            if (string.Equals(preview.FullPath, path, StringComparison.OrdinalIgnoreCase))
+                preview.RefreshRenameUndoAvailability();
+    }
 
     internal async Task RememberDeletedAsync(FileEntry entry, RecycleFileOperations.Token? token)
     {
@@ -498,7 +518,7 @@ internal sealed class ExplorerTab : IDisposable
             int generation = contentGeneration;
             Func<string, long?>? folderSize = lookup.HasSnapshots ? lookup.GetTotalSize : null;
             visibleEntries = new PreviewEntryList(result, cache, folderSize, isRecentFolder, generation,
-                path => deletedEntries.ContainsKey(path));
+                path => deletedEntries.ContainsKey(path), CanUndoRenamePath);
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
             Preview.ApplySortIndicator(column, sortDescending);
