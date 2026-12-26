@@ -14,6 +14,7 @@ internal sealed class ExplorerTab : IDisposable
     private readonly DispatcherTimer refreshTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     private readonly Action<Action> post;
     private readonly Func<string, bool>? isRecentFolder;
+    private readonly MoveUndoHistory? moveUndoHistory;
     private bool longPathsEnabled;
     private CancellationTokenSource? loadCancellation;
     private CancellationTokenSource? viewCancellation;
@@ -51,16 +52,18 @@ internal sealed class ExplorerTab : IDisposable
 
     public ExplorerTab(bool showHiddenFiles, Action<Action> post, double renderScale = 1,
         DirectoryIndexCache? indexCache = null, Func<string, bool>? isRecentFolder = null,
-        bool longPathsEnabled = true, PreviewBitmapStore? sharedStore = null)
+        bool longPathsEnabled = true, PreviewBitmapStore? sharedStore = null, MoveUndoHistory? moveUndoHistory = null)
     {
         this.post = post;
         this.indexCache = indexCache;
         this.isRecentFolder = isRecentFolder;
+        this.moveUndoHistory = moveUndoHistory;
         this.longPathsEnabled = longPathsEnabled;
         showHidden = showHiddenFiles;
         cache = new PreviewImageCache(renderScale, sharedStore);
         Preview = new ExplorerView { Cache = cache };
         if (indexCache is not null) indexCache.SnapshotsChanged += OnIndexSnapshotsChanged;
+        if (moveUndoHistory is not null) moveUndoHistory.Changed += OnMoveUndoChanged;
         Preview.SelectionChanged += (_, _) => StateChanged?.Invoke(this);
         Preview.ActivateRequested += (_, _) => ActivateSelection?.Invoke(this);
         Preview.ContextMenuRequested += (_, request) => ContextMenuRequested?.Invoke(this, request);
@@ -159,6 +162,15 @@ internal sealed class ExplorerTab : IDisposable
         foreach (EntryPreview preview in materialized)
             if (string.Equals(preview.FullPath, path, StringComparison.OrdinalIgnoreCase))
                 preview.RefreshRenameUndoAvailability();
+    }
+
+    private void OnMoveUndoChanged(string path)
+    {
+        IEnumerable<EntryPreview> materialized = visibleEntries is PreviewEntryList lazy
+            ? lazy.CreatedPreviews : visibleEntries;
+        foreach (EntryPreview preview in materialized)
+            if (string.Equals(preview.FullPath, path, StringComparison.OrdinalIgnoreCase))
+                preview.RefreshMoveUndoAvailability();
     }
 
     internal async Task RememberDeletedAsync(FileEntry entry, RecycleFileOperations.Token? token)
@@ -518,7 +530,8 @@ internal sealed class ExplorerTab : IDisposable
             int generation = contentGeneration;
             Func<string, long?>? folderSize = lookup.HasSnapshots ? lookup.GetTotalSize : null;
             visibleEntries = new PreviewEntryList(result, cache, folderSize, isRecentFolder, generation,
-                path => deletedEntries.ContainsKey(path), CanUndoRenamePath);
+                path => deletedEntries.ContainsKey(path), CanUndoRenamePath,
+                moveUndoHistory is null ? null : moveUndoHistory.CanUndo);
             Preview.SetEntries(visibleEntries);
             Preview.RestoreSelection();
             Preview.ApplySortIndicator(column, sortDescending);
@@ -698,6 +711,7 @@ internal sealed class ExplorerTab : IDisposable
         watcher?.Dispose();
         refreshTimer.Stop();
         if (indexCache is not null) indexCache.SnapshotsChanged -= OnIndexSnapshotsChanged;
+        if (moveUndoHistory is not null) moveUndoHistory.Changed -= OnMoveUndoChanged;
         cache.Dispose();
         loadCancellation?.Cancel();
         loadCancellation?.Dispose();

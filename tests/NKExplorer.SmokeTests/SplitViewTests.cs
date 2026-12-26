@@ -20,6 +20,7 @@ internal static class SplitViewTests
 {
     internal static async Task TestDropPolicy(string sandbox)
     {
+        MoveUndoTests.RunHistoryTests(sandbox);
         const DragDropEffects both = DragDropEffects.Copy | DragDropEffects.Move;
         string root = Path.Combine(sandbox, "drop-policy");
         string sourceDir = Path.Combine(root, "src");
@@ -225,6 +226,8 @@ internal static class SplitViewTests
             Check(window.BuildFolderOpenCommands(first, first.ActivePane, false, folderOnly) is null,
                 "A single view offered split open commands.");
             Check(ReferenceEquals(window.ActiveTab, first.ActivePane), "ActiveTab did not return the active pane.");
+
+            await MoveUndoTests.RunViewTests(window, first, root, dirA, dirD, Path.Combine(dirA, "folderChild"));
 
             await window.SetSplitCountAsync(2);
             Check(first.Panes.Count == 2 && first.ActivePaneIndex == 0, "The window did not split into two panes.");

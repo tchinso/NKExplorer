@@ -43,9 +43,11 @@ public partial class SettingsWindow : Window
         ShowHiddenFiles = HiddenBox.IsChecked == true,
         UseTileView = TileBox.IsChecked == true,
         FavoriteFolders = folderFavorites.Select(row => row.Key).ToList(),
-        ContextMenuFavoriteIds = new HashSet<string>(menuFavorites.Select(row => row.Key), StringComparer.OrdinalIgnoreCase),
+        ContextMenuFavoriteIds = new HashSet<string>(menuFavorites.Where(row => !ContextMenuFavorites.IsBuiltInId(row.Key))
+            .Select(row => row.Key), StringComparer.OrdinalIgnoreCase),
         ContextMenuFavoriteOrder = menuFavorites.Select(row => row.Key).ToList(),
-        ContextMenuFavoriteLabels = menuFavorites.ToDictionary(row => row.Key, row => row.Label, StringComparer.OrdinalIgnoreCase),
+        ContextMenuFavoriteLabels = menuFavorites.Where(row => !ContextMenuFavorites.IsBuiltInId(row.Key))
+            .ToDictionary(row => row.Key, row => row.Label, StringComparer.OrdinalIgnoreCase),
         AlwaysRunAsAdministrator = AlwaysAdminBox.IsChecked == true,
         EnableLongPaths = LongPathsBox.IsChecked == true,
         SingleClickOpen = SingleClickBox.IsChecked == true,
@@ -103,10 +105,14 @@ public partial class SettingsWindow : Window
 
         menuFavorites.Clear();
         var ids = settings.ContextMenuFavoriteIds ?? [];
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string id in (settings.ContextMenuFavoriteOrder ?? []).Concat(ids))
+        foreach (string id in ContextMenuFavorites.CompleteOrder(settings.ContextMenuFavoriteOrder, ids))
         {
-            if (string.IsNullOrWhiteSpace(id) || ContextMenuFavorites.IsBuiltIn(id) || !ids.Contains(id) || !seen.Add(id)) continue;
+            if (ContextMenuFavorites.LabelForId(id) is { } builtInLabel)
+            {
+                menuFavorites.Add(new FavoriteRow(id, builtInLabel));
+                continue;
+            }
+            if (ContextMenuFavorites.IsBuiltIn(id)) continue;
             string? savedLabel = settings.ContextMenuFavoriteLabels is not null &&
                 settings.ContextMenuFavoriteLabels.TryGetValue(id, out string? label) ? label : null;
             menuFavorites.Add(new FavoriteRow(id, string.IsNullOrWhiteSpace(savedLabel) ? FavoriteLabel(id) : savedLabel));
@@ -134,6 +140,8 @@ public partial class SettingsWindow : Window
     {
         UpdateButtons(FavoriteFolderList, folderFavorites.Count, FolderUpButton, FolderDownButton, FolderRemoveButton);
         UpdateButtons(ContextFavoriteList, menuFavorites.Count, ContextUpButton, ContextDownButton, ContextRemoveButton);
+        ContextRemoveButton.IsEnabled = ContextFavoriteList.SelectedItem is FavoriteRow row &&
+            !ContextMenuFavorites.IsBuiltInId(row.Key);
     }
 
     private static void UpdateButtons(ListBox list, int count, Button up, Button down, Button remove)
@@ -166,7 +174,11 @@ public partial class SettingsWindow : Window
     private void OnFolderRemove(object? sender, RoutedEventArgs e) => RemoveFavorite(folderFavorites, FavoriteFolderList);
     private void OnContextUp(object? sender, RoutedEventArgs e) => MoveFavorite(menuFavorites, ContextFavoriteList, -1);
     private void OnContextDown(object? sender, RoutedEventArgs e) => MoveFavorite(menuFavorites, ContextFavoriteList, 1);
-    private void OnContextRemove(object? sender, RoutedEventArgs e) => RemoveFavorite(menuFavorites, ContextFavoriteList);
+    private void OnContextRemove(object? sender, RoutedEventArgs e)
+    {
+        if (ContextFavoriteList.SelectedItem is FavoriteRow row && !ContextMenuFavorites.IsBuiltInId(row.Key))
+            RemoveFavorite(menuFavorites, ContextFavoriteList);
+    }
 
     private void PopulateFonts()
     {

@@ -13,7 +13,7 @@ public sealed class UserSettings
 
     public HashSet<string> ContextMenuFavoriteIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Display order of starred Windows shell commands.</summary>
+    /// <summary>Display order of app commands and starred Windows shell commands.</summary>
     public List<string> ContextMenuFavoriteOrder { get; set; } = [];
 
     /// <summary>Last known labels, so command favorites remain recognizable in settings.</summary>

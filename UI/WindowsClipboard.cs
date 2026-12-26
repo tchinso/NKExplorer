@@ -11,24 +11,33 @@ internal static class WindowsClipboard
 {
     public static void CopyFiles(IEnumerable<string> paths, bool cut)
     {
+        Forms.DataObject? data = CreateFileData(paths, cut);
+        if (data is not null) Forms.Clipboard.SetDataObject(data, true);
+    }
+
+    internal static Forms.DataObject? CreateFileData(IEnumerable<string> paths, bool cut)
+    {
         var files = new System.Collections.Specialized.StringCollection();
         foreach (string path in paths) files.Add(path);
-        if (files.Count == 0) return;
+        if (files.Count == 0) return null;
         var data = new Forms.DataObject();
         data.SetFileDropList(files);
         data.SetData("Preferred DropEffect", new MemoryStream(BitConverter.GetBytes(cut ? 2 : 1)));
-        Forms.Clipboard.SetDataObject(data, true);
+        return data;
     }
 
     public static void SetText(string text) => Forms.Clipboard.SetText(text);
 
     public static uint SequenceNumber() => Native.GetClipboardSequenceNumber();
 
-    public static bool TryReadFileDrop(out string[] paths, out bool move)
+    public static bool TryReadFileDrop(out string[] paths, out bool move) =>
+        TryReadFileDrop(Forms.Clipboard.GetDataObject(), out paths, out move);
+
+    internal static bool TryReadFileDrop(Forms.IDataObject? data, out string[] paths, out bool move)
     {
         paths = [];
         move = false;
-        if (Forms.Clipboard.GetDataObject() is not Forms.IDataObject data ||
+        if (data is null ||
             !data.GetDataPresent(Forms.DataFormats.FileDrop) ||
             data.GetData(Forms.DataFormats.FileDrop) is not string[] files || files.Length == 0)
             return false;

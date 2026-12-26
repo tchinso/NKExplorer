@@ -306,7 +306,8 @@ public sealed class SettingsStore
             (settings.ContextMenuFavoriteIds ?? []).Where(id => !string.IsNullOrWhiteSpace(id) && !ContextMenuFavorites.IsBuiltIn(id)),
             StringComparer.OrdinalIgnoreCase);
         settings.ContextMenuFavoriteOrder = (settings.ContextMenuFavoriteOrder ?? [])
-            .Where(id => !string.IsNullOrWhiteSpace(id) && settings.ContextMenuFavoriteIds.Contains(id))
+            .Where(id => !string.IsNullOrWhiteSpace(id) &&
+                (ContextMenuFavorites.IsBuiltInId(id) || settings.ContextMenuFavoriteIds.Contains(id)))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

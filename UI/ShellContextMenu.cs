@@ -51,7 +51,8 @@ internal static class ShellContextMenu
     }
 
     /// <summary>Shows app commands for cached entries which no longer have shell objects.</summary>
-    public static void ShowAppOnly(Window owner, PixelPoint location, IReadOnlyList<ShellContextAppCommand> commands)
+    public static void ShowAppOnly(Window owner, PixelPoint location, IReadOnlyList<ShellContextAppCommand> commands,
+        IList<string>? favoriteOrder = null)
     {
         var menu = new ContextMenu
         {
@@ -64,6 +65,7 @@ internal static class ShellContextMenu
         menu.PlacementRect = new Rect(local.X, local.Y, 1, 1);
         AddAppCommands(menu.Items, commands);
         if (menu.Items.Count > 0 && menu.Items[^1] is Separator) menu.Items.RemoveAt(menu.Items.Count - 1);
+        OrderRootItems(menu.Items, favoriteOrder);
         if (menu.Items.Count > 0) menu.Open(owner);
     }
 
@@ -96,6 +98,7 @@ internal static class ShellContextMenu
         private readonly ShellMenuWorker worker;
         private readonly ShellMenuBuilder builder;
         private readonly IReadOnlyList<ShellContextAppCommand>? appCommands;
+        private readonly IList<string>? favoriteOrder;
         private readonly ContextMenu root = new()
         {
             Placement = PlacementMode.AnchorAndGravity,
@@ -115,6 +118,7 @@ internal static class ShellContextMenu
             this.favorites = favorites;
             this.cancellationToken = cancellationToken;
             this.appCommands = appCommands;
+            this.favoriteOrder = favoriteOrder;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
             worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
             builder = new ShellMenuBuilder(favorites, saveFavorites,
@@ -140,7 +144,7 @@ internal static class ShellContextMenu
 
         internal void Show(PixelPoint location)
         {
-            FillLoading(root.Items, appCommands);
+            FillLoading(root.Items, appCommands, favoriteOrder);
             Position(root, location);
             root.Open(owner);
             worker.Start();
@@ -156,7 +160,7 @@ internal static class ShellContextMenu
         private void PopulateMenu(IReadOnlyList<ShellMenuEntry> entries)
         {
             if (closed) return;
-            FillLoaded(root.Items, appCommands, builder.Build(entries));
+            FillLoaded(root.Items, appCommands, builder.Build(entries), favoriteOrder);
         }
 
         private void Invoke(Action<ShellMenuSession> action)
@@ -188,7 +192,7 @@ internal static class ShellContextMenu
                     Dialogs.Warn(owner, "NKExplorer", $"명령을 실행할 수 없습니다.\n{exception.Message}");
                 return;
             }
-            FillError(root.Items, appCommands, exception, error => Dialogs.Warn(owner, "NKExplorer", error.Message));
+            FillError(root.Items, appCommands, exception, error => Dialogs.Warn(owner, "NKExplorer", error.Message), favoriteOrder);
         }
 
         private void DisposeWhenIdle()
@@ -213,7 +217,11 @@ internal static class ShellContextMenu
         {
             if (!command.Visible) continue;
             Action invoke = command.Invoke;
-            var item = new MenuItem { Header = command.Header, IsEnabled = command.IsEnabled };
+            var item = new MenuItem
+            {
+                Header = command.Header, IsEnabled = command.IsEnabled,
+                Tag = ContextMenuFavorites.IdForLabel(command.Header)
+            };
             item.Click += (_, _) => invoke();
             target.Add(item);
         }
@@ -221,31 +229,52 @@ internal static class ShellContextMenu
     }
 
     /// <summary>Root items while the shell menu is loading; app commands stay at the top.</summary>
-    internal static void FillLoading(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands)
+    internal static void FillLoading(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
+        IList<string>? favoriteOrder = null)
     {
         target.Clear();
         AddAppCommands(target, commands);
         target.Add(new MenuItem { Header = "메뉴 불러오는 중…", IsEnabled = false });
+        OrderRootItems(target, favoriteOrder);
     }
 
     /// <summary>Root items after the shell menu loaded, preserving app commands at the top.</summary>
     internal static void FillLoaded(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
-        IReadOnlyList<MenuItem> shellItems)
+        IReadOnlyList<MenuItem> shellItems, IList<string>? favoriteOrder = null)
     {
         target.Clear();
         AddAppCommands(target, commands);
         foreach (MenuItem item in shellItems) target.Add(item);
+        OrderRootItems(target, favoriteOrder);
     }
 
     /// <summary>Root items when the shell menu failed; app commands remain usable above the error.</summary>
     internal static void FillError(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
-        Exception exception, Action<Exception> showDetails)
+        Exception exception, Action<Exception> showDetails, IList<string>? favoriteOrder = null)
     {
         target.Clear();
         AddAppCommands(target, commands);
         var error = new MenuItem { Header = "Windows 메뉴를 불러오지 못했습니다. 자세히 보기" };
         error.Click += (_, _) => showDetails(exception);
         target.Add(error);
+        OrderRootItems(target, favoriteOrder);
+    }
+
+    private static void OrderRootItems(ItemCollection target, IList<string>? favoriteOrder)
+    {
+        if (favoriteOrder is null) return;
+        MenuItem[] items = target.OfType<MenuItem>().ToArray();
+        var visibleFavorites = items.Select(item => item.Tag as string)
+            .Where(id => id is not null && !ContextMenuFavorites.IsBuiltInId(id))
+            .Select(id => id!);
+        var order = ContextMenuFavorites.CompleteOrder(favoriteOrder, visibleFavorites)
+            .Select((id, index) => (id, index))
+            .ToDictionary(item => item.id, item => item.index, StringComparer.OrdinalIgnoreCase);
+        var sorted = items.Select((item, index) => (item, index))
+            .OrderBy(pair => pair.item.Tag is string id ? order.GetValueOrDefault(id, int.MaxValue) : int.MaxValue)
+            .ThenBy(pair => pair.index).Select(pair => pair.item).ToArray();
+        target.Clear();
+        foreach (MenuItem item in sorted) target.Add(item);
     }
 
     /// <summary>Builds the visible menu tree from shell entries, independently of the shell worker.</summary>
@@ -291,14 +320,17 @@ internal static class ShellContextMenu
             foreach (ShellMenuEntry favorite in found.OrderBy(entry => order.GetValueOrDefault(entry.Key, int.MaxValue)))
             {
                 MenuItem? item = CreateItem(favorite, showFavoriteStars: false);
-                if (item is not null) result.Add(item);
+                if (item is not null)
+                {
+                    item.Tag = favorite.Key;
+                    result.Add(item);
+                }
             }
 
-            var more = new MenuItem { Header = "더 보기" };
+            var more = new MenuItem { Header = "더 보기", Tag = "app:more" };
             AddEntries(more.Items, entries, showFavoriteStars: true);
             if (more.Items.Count > 0) result.Add(more);
-            // The original shell menu stays at the very bottom of the root menu.
-            var original = new MenuItem { Header = "Windows 원본 메뉴" };
+            var original = new MenuItem { Header = "Windows 원본 메뉴", Tag = "app:original" };
             original.Click += (_, _) => showOriginal();
             result.Add(original);
             return result;
@@ -385,7 +417,15 @@ internal static class ShellContextMenu
             else
             {
                 favorites.Add(key);
-                if (favoriteOrder is not null && !favoriteOrder.Contains(key, StringComparer.OrdinalIgnoreCase)) favoriteOrder.Add(key);
+                if (favoriteOrder is not null && !favoriteOrder.Contains(key, StringComparer.OrdinalIgnoreCase))
+                {
+                    int index = -1;
+                    for (int i = 0; i < favoriteOrder.Count; i++)
+                        if (favoriteOrder[i].Equals("app:more", StringComparison.OrdinalIgnoreCase) ||
+                            favoriteOrder[i].Equals("app:original", StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+                    if (index < 0) favoriteOrder.Add(key);
+                    else favoriteOrder.Insert(index, key);
+                }
                 if (favoriteLabels is not null && currentLabels.TryGetValue(key, out string? label)) favoriteLabels[key] = label;
                 starred = true;
             }

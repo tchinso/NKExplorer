@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -13,6 +14,9 @@ using Color = Avalonia.Media.Color;
 using Button = Avalonia.Controls.Button;
 using CheckBox = Avalonia.Controls.CheckBox;
 using ComboBox = Avalonia.Controls.ComboBox;
+using ListBox = Avalonia.Controls.ListBox;
+using Point = Avalonia.Point;
+using TabControl = Avalonia.Controls.TabControl;
 
 namespace NKExplorer.SmokeTests;
 
@@ -128,6 +132,48 @@ internal static class PathAndClickTests
             var view = new ExplorerView();
             window = new Window { Width = 640, Height = 420, Content = view, ShowInTaskbar = false };
             window.Show();
+            var other = new EntryPreview(new FileEntry("other.txt", Path.Combine(directory, "other.txt"), false,
+                4, DateTimeOffset.Now, FileAttributes.Normal), cache);
+            view.SetEntries(new[] { preview, other });
+            Dispatcher.UIThread.RunJobs();
+
+            foreach (bool tiles in new[] { false, true })
+            {
+                view.SetTileView(tiles);
+                view.ResetSelection();
+                view.ApplyClickSettings(false, false);
+                Dispatcher.UIThread.RunJobs();
+                string rowClass = tiles ? "tile" : "detailsRow";
+                Check(await FindVisualAsync<Border>(view, border =>
+                    border.Classes.Contains(rowClass) && ReferenceEquals(border.DataContext, other)) is not null,
+                    "The rows needed for hover selection were not realized.");
+                MovePointerOver(window, view, preview, tiles);
+                Check(view.SelectedCount == 0, "Hover selected an item when single-click open was disabled.");
+
+                view.ApplyClickSettings(true, false);
+                MovePointerOver(window, view, preview, tiles);
+                Check(view.SelectedPreviews.Count == 1 && ReferenceEquals(view.SelectedPreviews[0], preview),
+                    "Hover did not select the item in single-click mode.");
+                MovePointerOver(window, view, other, tiles, modifiers: KeyModifiers.Control);
+                MovePointerOver(window, view, other, tiles, buttons: RawInputModifiers.LeftMouseButton);
+                MovePointerOver(window, view, other, tiles, pointerType: PointerType.Touch);
+                Check(view.SelectedPreviews.Count == 1 && ReferenceEquals(view.SelectedPreviews[0], preview),
+                    "Hover changed selection during a modified, pressed, or touch gesture.");
+
+                view.ScheduleOpenForTests(preview);
+                MovePointerOver(window, view, other, tiles);
+                Check(ReferenceEquals(view.SelectedPreviews[0], preview),
+                    "Hover changed the target of a pending single-click open.");
+                view.ApplyClickSettings(false, false);
+                view.ApplyClickSettings(true, false);
+                MovePointerOver(window, view, other, tiles);
+                Check(view.SelectedPreviews.Count == 1 && ReferenceEquals(view.SelectedPreviews[0], other),
+                    "Moving onto another item did not change the hovered selection.");
+                view.SelectAll();
+                MovePointerOver(window, view, preview, tiles);
+                Check(view.SelectedCount == 2, "Hovering a selected item cleared a multi-selection.");
+            }
+            view.SetTileView(false);
             view.SetEntries(new[] { preview });
             Dispatcher.UIThread.RunJobs();
 
@@ -195,6 +241,21 @@ internal static class PathAndClickTests
                 actionBox.SelectedIndex = 0;
                 Check(!settingsDialog.BuildResult().SingleClickDoubleClickProperties,
                     "The selected rename action was not saved in the dialog result.");
+
+                settingsDialog.FindControl<TabControl>("Tabs")!.SelectedIndex = 1;
+                Dispatcher.UIThread.RunJobs();
+                var folderList = settingsDialog.FindControl<ListBox>("FavoriteFolderList")!;
+                var menuList = settingsDialog.FindControl<ListBox>("ContextFavoriteList")!;
+                Check(await FindVisualAsync<ListBox>(settingsDialog, list =>
+                    ReferenceEquals(list, menuList) && list.Bounds.Height > 200) is not null,
+                    "The favorite lists were not laid out.");
+                Point? folderPosition = folderList.TranslatePoint(new Point(), settingsDialog);
+                Point? menuPosition = menuList.TranslatePoint(new Point(), settingsDialog);
+                Check(folderPosition is not null && menuPosition is not null &&
+                    folderPosition.Value.X < menuPosition.Value.X &&
+                    Math.Abs(folderPosition.Value.Y - menuPosition.Value.Y) < 2 &&
+                    folderList.Bounds.Height > 200 && menuList.Bounds.Height > 200,
+                    "Favorite lists were not displayed side by side with room to browse.");
             }
             finally { settingsDialog.Close(); }
 
@@ -508,6 +569,19 @@ internal static class PathAndClickTests
         }
         Check(offStore.LoadRecent().SequenceEqual([folders[7]]),
             "Closing a window with saving off changed recent.json.");
+    }
+
+    private static void MovePointerOver(Window window, ExplorerView view, EntryPreview preview, bool tiles,
+        KeyModifiers modifiers = KeyModifiers.None, RawInputModifiers buttons = RawInputModifiers.None,
+        PointerType pointerType = PointerType.Mouse)
+    {
+        string rowClass = tiles ? "tile" : "detailsRow";
+        Border row = view.GetVisualDescendants().OfType<Border>().First(border =>
+            border.Classes.Contains(rowClass) && ReferenceEquals(border.DataContext, preview));
+        var pointer = new Pointer(1, pointerType, true);
+        var args = new PointerEventArgs(InputElement.PointerMovedEvent, row, pointer, window, new Point(10, 10), 0,
+            new PointerPointProperties(buttons, PointerUpdateKind.Other), modifiers);
+        row.RaiseEvent(args);
     }
 
     private static async Task<Border?> WaitForRecentRowAsync(ExplorerTab tab, Func<Color, bool>? colorMatches = null)

@@ -537,8 +537,15 @@ public sealed partial class ExplorerView : UserControl
 
     private void OnPointerMoved(object? sender, PointerEventArgs e)
     {
-        if (dragStart is null) return;
         PointerPoint point = e.GetCurrentPoint(List);
+        if (dragStart is null)
+        {
+            SelectHoveredPreview(PreviewAt(e.Source as Visual), e.Pointer.Type, e.KeyModifiers,
+                point.Properties.IsLeftButtonPressed || point.Properties.IsRightButtonPressed ||
+                point.Properties.IsMiddleButtonPressed || point.Properties.IsXButton1Pressed ||
+                point.Properties.IsXButton2Pressed);
+            return;
+        }
         if (!point.Properties.IsLeftButtonPressed) return;
         if (Math.Abs(point.Position.X - dragOrigin.X) < 4 && Math.Abs(point.Position.Y - dragOrigin.Y) < 4) return;
 
@@ -550,6 +557,19 @@ public sealed partial class ExplorerView : UserControl
         if (selected.Count == 0) return;
         e.Handled = true;
         DragRequested?.Invoke(this, new ExplorerDragRequest(start, selected.Select(item => item.Entry.FullPath).ToArray()));
+    }
+
+    /// <summary>Selects a hovered item in single-click mode without disturbing a drag or multi-selection gesture.</summary>
+    internal void SelectHoveredPreview(EntryPreview? preview, PointerType pointerType,
+        KeyModifiers modifiers, bool buttonPressed)
+    {
+        if (!singleClickOpen || pendingOpenPreview is not null || pointerType != PointerType.Mouse ||
+            modifiers != KeyModifiers.None || buttonPressed || preview is null || IsSelected(preview) ||
+            IndexOfPreview(preview) < 0) return;
+
+        SelectSingle(preview);
+        anchor = preview;
+        SelectionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Raised when the user starts dragging the selection out of the list.</summary>

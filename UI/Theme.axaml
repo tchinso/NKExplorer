@@ -290,6 +290,9 @@
   <Style Selector="TextBlock.fileName.renameUndo, TextBlock.tileName.renameUndo, Border.detailsRow.recent TextBlock.fileName.renameUndo, ListBoxItem:selected Border.detailsRow.recent TextBlock.fileName.renameUndo, Border.tile.recent.selected TextBlock.tileName.renameUndo">
     <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
   </Style>
+  <Style Selector="TextBlock.fileName.moveUndo, TextBlock.tileName.moveUndo, Border.detailsRow.recent TextBlock.fileName.moveUndo, ListBoxItem:selected Border.detailsRow.recent TextBlock.fileName.moveUndo, Border.tile.recent.selected TextBlock.tileName.moveUndo">
+    <Setter Property="Foreground" Value="#A33CC6" />
+  </Style>
   <Style Selector="TextBlock.fileName.deleted, TextBlock.tileName.deleted, Border.detailsRow.recent TextBlock.fileName.deleted, ListBoxItem:selected Border.detailsRow.recent TextBlock.fileName.deleted, Border.tile.recent.selected TextBlock.tileName.deleted">
     <Setter Property="Foreground" Value="#E53935" />
     <Setter Property="TextDecorations" Value="Strikethrough" />

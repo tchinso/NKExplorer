@@ -84,6 +84,13 @@ internal static class ShellMenuBehaviorTests
             item.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
         Check(calls == 111, "An available paste or undo command did not invoke its action.");
 
+        List<MenuItem> orderedShellItems = builder.Build([Leaf("verb:print", "인쇄", 5)]);
+        ShellContextMenu.FillLoaded(host.Items, available, orderedShellItems,
+            ["app:original", "verb:print", "app:paste", "app:undo-delete", "app:more", "app:undo-rename"]);
+        Check(host.Items.OfType<MenuItem>().Select(item => item.Header?.ToString()).SequenceEqual(
+            new[] { "Windows 원본 메뉴", "인쇄", "붙여넣기", "삭제 취소", "더 보기", "이름 바꾸기 취소" }),
+            "Built-ins and shell favorites did not follow their shared configured order.");
+
         var noPasteBuilder = new ShellContextMenu.ShellMenuBuilder(new HashSet<string>(), () => { }, _ => { }, () => { },
             appPasteAvailable: false);
         List<MenuItem> noPaste = noPasteBuilder.Build([

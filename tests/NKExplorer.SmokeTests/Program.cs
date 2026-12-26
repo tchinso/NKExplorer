@@ -1656,6 +1656,7 @@ internal static class Program
                         await TestWindowsExplorerLauncherAsync();
                         TestContextMenuFavorites();
                         ShellMenuBehaviorTests.Run();
+                        ClipboardMenuTests.Run();
                         menuHost.Close();
                         menuHost = null;
 

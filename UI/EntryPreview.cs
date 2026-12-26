@@ -15,6 +15,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     private readonly PreviewImageCache cache;
     private readonly long? folderSize;
     private readonly Func<string, bool>? canUndoRename;
+    private readonly Func<string, bool>? canUndoMove;
     private Geometry? geometry;
     private IBrush? brush;
     // The cache owns the decoded bitmap; a row keeps only a weak reference so a
@@ -32,7 +33,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
 
     internal EntryPreview(FileEntry entry, PreviewImageCache cache, long? folderSize = null,
         int generation = 0, int index = -1, bool recentFolder = false, bool deleted = false,
-        Func<string, bool>? canUndoRename = null)
+        Func<string, bool>? canUndoRename = null, Func<string, bool>? canUndoMove = null)
     {
         Entry = entry;
         this.cache = cache;
@@ -42,6 +43,7 @@ internal sealed class EntryPreview : INotifyPropertyChanged
         isRecentFolder = recentFolder;
         IsDeleted = deleted;
         this.canUndoRename = canUndoRename;
+        this.canUndoMove = canUndoMove;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -53,6 +55,8 @@ internal sealed class EntryPreview : INotifyPropertyChanged
     /// <summary>Uses the same availability check as the rename-undo command.</summary>
     public bool CanUndoRename => !IsDeleted && canUndoRename?.Invoke(FullPath) == true;
     internal void RefreshRenameUndoAvailability() => Raise(nameof(CanUndoRename));
+    public bool CanUndoMove => !IsDeleted && Entry.IsDirectory && canUndoMove?.Invoke(FullPath) == true;
+    internal void RefreshMoveUndoAvailability() => Raise(nameof(CanUndoMove));
     internal int Generation { get; }
     internal int Index { get; }
     public string TypeText => typeText ??= Formatting.TypeName(Entry);

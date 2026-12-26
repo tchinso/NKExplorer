@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
     private ExplorerTab? filterTargetTab;
     private string filterTargetText = string.Empty;
     private readonly RecentDirectories recentDirectories = new();
+    private readonly MoveUndoHistory moveUndoHistory = new();
     private readonly PreviewBitmapStore imageStore;
     private readonly DirectoryIndexCache indexCache = new(action => Dispatcher.UIThread.Post(action));
     private readonly string? initialPath;
@@ -189,7 +190,7 @@ public sealed partial class MainWindow : Window
     {
         var tab = new ExplorerTab(settings.ShowHiddenFiles, action => Dispatcher.UIThread.Post(action),
             RenderScale, indexCache, path => settings.HighlightRecentFolders && recentDirectories.Contains(path),
-            settings.EnableLongPaths, imageStore);
+            settings.EnableLongPaths, imageStore, moveUndoHistory);
         if (settings.UseTileView) tab.SetTileView(true);
         tab.Preview.ApplyClickSettings(settings.SingleClickOpen, settings.DoubleClickBackgroundUp,
             settings.SingleClickDoubleClickProperties);
@@ -741,6 +742,9 @@ public sealed partial class MainWindow : Window
 
         ExplorerWorkspace? workspace = WorkspaceOf(tab);
         var appCommands = new List<ShellContextAppCommand>();
+        string[] moveUndoTargets = request.Background
+            ? [tab.CurrentPath]
+            : selectedEntries.Where(entry => entry.IsDirectory).Select(entry => entry.FullPath).ToArray();
         if (BuildFolderOpenCommands(workspace, tab, request.Background, selectedEntries) is { } folderCommands)
             appCommands.AddRange(folderCommands);
         if (request.Background)
@@ -750,6 +754,8 @@ public sealed partial class MainWindow : Window
             catch (ExternalException) { canPaste = false; }
             appCommands.Add(ShellContextAppCommand.WhenAvailable("붙여넣기",
                 () => _ = RunForContextTabAsync(tab, PasteAsync), canPaste, "paste"));
+            appCommands.Add(ShellContextAppCommand.WhenAvailable("이동 취소",
+                () => _ = UndoMovesAsync(moveUndoTargets), moveUndoTargets.Any(moveUndoHistory.CanUndo)));
         }
         else
         {
@@ -760,6 +766,9 @@ public sealed partial class MainWindow : Window
                 () => _ = UndoDeleteAsync(tab), tab.CanUndoDeleteSelection));
             appCommands.Add(ShellContextAppCommand.WhenAvailable("이름 바꾸기 취소",
                 () => _ = UndoRenameAsync(tab), tab.CanUndoRenameSelection));
+            appCommands.Add(ShellContextAppCommand.WhenAvailable("이동 취소",
+                () => _ = UndoMovesAsync(moveUndoTargets), moveUndoTargets.Any(moveUndoHistory.CanUndo)));
+            appCommands.AddRange(BuildClipboardShellCommands(selection, CopyFilesToClipboard));
             // Route the shell's delete verb through the app so its temporary
             // deleted-row cache and undo remain available for every entry point.
             appCommands.Add(new ShellContextAppCommand("삭제",
@@ -774,7 +783,7 @@ public sealed partial class MainWindow : Window
                     settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token, appCommands,
                     settings.ContextMenuFavoriteOrder, settings.ContextMenuFavoriteLabels);
             else if (selection.Length == 0)
-                ShellContextMenu.ShowAppOnly(this, request.ScreenPoint, appCommands);
+                ShellContextMenu.ShowAppOnly(this, request.ScreenPoint, appCommands, settings.ContextMenuFavoriteOrder);
             else
                 ShellContextMenu.Show(this, selection,
                     request.ScreenPoint, settings.ContextMenuFavoriteIds, SaveSettings, cancellation.Token,
@@ -900,7 +909,24 @@ public sealed partial class MainWindow : Window
     private void CopySelection(bool cut)
     {
         string[] paths = ActiveTab?.SelectedLiveEntries().Select(entry => entry.FullPath).ToArray() ?? [];
-        if (paths.Length == 0) return;
+        CopyFilesToClipboard(paths, cut);
+    }
+
+    /// <summary>Routes native copy and cut verbs through the same clipboard as keyboard shortcuts.</summary>
+    internal static IReadOnlyList<ShellContextAppCommand> BuildClipboardShellCommands(
+        IReadOnlyList<string> selection, Action<IReadOnlyList<string>, bool> copy)
+    {
+        string[] paths = selection.ToArray();
+        return
+        [
+            new ShellContextAppCommand("복사", () => copy(paths, false), paths.Length > 0, "copy", Visible: false),
+            new ShellContextAppCommand("잘라내기", () => copy(paths, true), paths.Length > 0, "cut", Visible: false)
+        ];
+    }
+
+    private void CopyFilesToClipboard(IReadOnlyList<string> paths, bool cut)
+    {
+        if (paths.Count == 0) return;
         try { WindowsClipboard.CopyFiles(paths, cut); }
         catch (ExternalException exception) { ShowError("클립보드에 복사할 수 없습니다.", exception); }
     }
@@ -1435,10 +1461,12 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>Copies or moves dropped paths once, then refreshes every live view that shows either side.</summary>
-    private async Task HandlePathsDroppedAsync(ExplorerTab source, ExplorerDropRequest request)
+    internal async Task HandlePathsDroppedAsync(ExplorerTab source, ExplorerDropRequest request)
     {
+        MoveUndoHistory.PendingMove? pending = null;
         try
         {
+            if (request.Move) pending = MoveUndoHistory.Capture(request.Paths, request.Target);
             bool completed = await ShellFileOperations.CopyAsync(request.Paths, request.Target, request.Move, Handle);
             if (!completed && !source.IsDisposed && source.CurrentPath is { } sourcePath)
                 indexCache.InvalidatePointInTime(sourcePath);
@@ -1456,6 +1484,46 @@ public sealed partial class MainWindow : Window
         catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException)
         { ShowError("파일 작업을 완료할 수 없습니다.", exception); }
+        finally { moveUndoHistory.Complete(pending); }
+    }
+
+    /// <summary>Undo the most recent reversible drag into each selected destination folder.</summary>
+    internal async Task UndoMovesAsync(IReadOnlyList<string> folders)
+    {
+        var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string folder in folders)
+        {
+            MoveUndoHistory.Batch? batch = moveUndoHistory.Begin(folder);
+            if (batch is null) continue;
+            affected.Add(folder);
+            if (PathPolicy.Parent(folder) is { } folderParent) affected.Add(folderParent);
+            try
+            {
+                foreach (MoveUndoHistory.Item item in batch.Items.ToArray())
+                {
+                    if (!MoveUndoHistory.IsSafe(item))
+                        throw new IOException("이동한 항목이 변경되었거나 원래 위치에 같은 이름의 항목이 있습니다.");
+                    string parent = PathPolicy.Parent(item.OriginalPath)!;
+                    affected.Add(parent);
+                    if (!await ShellFileOperations.CopyAsync([item.DestinationPath], parent, true, Handle)) break;
+                    if ((File.Exists(item.DestinationPath) || Directory.Exists(item.DestinationPath)) ||
+                        (!File.Exists(item.OriginalPath) && !Directory.Exists(item.OriginalPath)))
+                        throw new IOException("항목을 원래 위치로 되돌렸는지 확인할 수 없습니다.");
+                    moveUndoHistory.CompleteItem(batch, item);
+                }
+            }
+            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException)
+            { ShowError("이동을 취소할 수 없습니다.", exception); }
+            finally { moveUndoHistory.End(batch); }
+        }
+
+        foreach (ExplorerTab pane in AllPanes.ToArray())
+        {
+            if (pane.IsDisposed || pane.CurrentPath is not { } current || !affected.Contains(current)) continue;
+            indexCache.InvalidatePointInTime(current);
+            await pane.ReloadAsync();
+        }
     }
 
     private void ShowError(string message, Exception exception) =>

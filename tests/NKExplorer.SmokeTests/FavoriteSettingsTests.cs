@@ -43,25 +43,36 @@ internal static class FavoriteSettingsTests
             Dispatcher.UIThread.RunJobs();
             var folders = dialog.FindControl<ListBox>("FavoriteFolderList")!;
             var commands = dialog.FindControl<ListBox>("ContextFavoriteList")!;
-            Check(folders.Items.Count == 3 && commands.Items.Count == 3,
+            Check(folders.Items.Count == 3 && commands.Items.Count == 3 + ContextMenuFavorites.BuiltInCommands.Length,
                 "Settings did not show saved folders and command favorites.");
 
             folders.SelectedIndex = 2;
             Click(dialog, "FolderUpButton");
             folders.SelectedIndex = 2;
             Click(dialog, "FolderRemoveButton");
-            commands.SelectedIndex = 2;
+            commands.SelectedIndex = IndexOf(commands, "7-Zip");
             Click(dialog, "ContextUpButton");
-            commands.SelectedIndex = 0;
+            commands.SelectedIndex = IndexOf(commands, "열기");
             Click(dialog, "ContextRemoveButton");
+            commands.SelectedIndex = IndexOf(commands, "이동 취소");
+            Check(!dialog.FindControl<Button>("ContextRemoveButton")!.IsEnabled,
+                "A built-in menu item exposed the remove action.");
+            Click(dialog, "ContextRemoveButton");
+            Check(IndexOf(commands, "이동 취소") >= 0, "A built-in menu item was removed.");
+            commands.SelectedIndex = IndexOf(commands, "붙여넣기");
+            Click(dialog, "ContextUpButton");
 
             UserSettings result = dialog.BuildResult();
             Check(result.FavoriteFolders.SequenceEqual(new[] { @"C:\one", @"C:\three" }),
                 "Folder favorite changes were not reflected in the confirmed order.");
-            Check(result.ContextMenuFavoriteOrder.SequenceEqual(new[] { "label:/7-zip", "verb:properties" }) &&
+            Check(result.ContextMenuFavoriteOrder.Where(id => result.ContextMenuFavoriteIds.Contains(id))
+                    .SequenceEqual(new[] { "label:/7-zip", "verb:properties" }) &&
                 result.ContextMenuFavoriteIds.SetEquals(new[] { "label:/7-zip", "verb:properties" }) &&
                 result.ContextMenuFavoriteLabels["label:/7-zip"] == "7-Zip",
                 "Command favorite order, removal, or display labels were lost.");
+            Check(result.ContextMenuFavoriteOrder.IndexOf("app:paste") < result.ContextMenuFavoriteOrder.IndexOf("app:undo-move") &&
+                ContextMenuFavorites.BuiltInCommands.All(item => result.ContextMenuFavoriteOrder.Contains(item.Id)),
+                "Built-in menu order was not changed or a built-in was lost.");
             Check(source.FavoriteFolders.Count == 3 && source.ContextMenuFavoriteIds.Contains("verb:open"),
                 "Editing the dialog changed live settings before confirmation.");
 
@@ -79,6 +90,9 @@ internal static class FavoriteSettingsTests
         }
         finally { dialog.Close(); }
     }
+
+    private static int IndexOf(ListBox list, string label) =>
+        Enumerable.Range(0, list.Items.Count).First(index => list.Items[index]?.ToString() == label);
 
     private static void Click(SettingsWindow dialog, string buttonName)
     {

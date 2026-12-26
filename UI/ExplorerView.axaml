@@ -23,6 +23,7 @@
                      Classes="fileName"
                      Classes.deleted="{Binding IsDeleted}"
                      Classes.renameUndo="{Binding CanUndoRename}"
+                     Classes.moveUndo="{Binding CanUndoMove}"
                      ToolTip.Tip="{Binding FullPath}"
                      VerticalAlignment="Center"
                      TextTrimming="CharacterEllipsis" />
@@ -56,6 +57,7 @@
                      Classes="tileName"
                      Classes.deleted="{Binding IsDeleted}"
                      Classes.renameUndo="{Binding CanUndoRename}"
+                     Classes.moveUndo="{Binding CanUndoMove}"
                      TextWrapping="Wrap"
                      MaxLines="2"
                      TextTrimming="CharacterEllipsis"
