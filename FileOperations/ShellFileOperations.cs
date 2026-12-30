@@ -74,8 +74,10 @@ internal static class ShellFileOperations
                 Check(operation.SetOperationFlags(AllowUndo | NoConfirmMakeDirectory | RecycleOnDelete | AddUndoRecord));
                 if (owner != IntPtr.Zero) Check(operation.SetOwnerWindow(owner));
                 queue(operation);
-                Check(operation.PerformOperations());
+                // From this point on the shell may already have changed files.
+                // Any later error or cancellation must be reported, never replayed.
                 performed = true;
+                Check(operation.PerformOperations());
                 Check(operation.GetAnyOperationsAborted(out bool aborted));
                 completion.SetResult(!aborted);
             }

@@ -22,10 +22,15 @@
     <PackageReference Include="Avalonia" Version="12.2.1" />
     <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="SharpCompress" Version="0.50.12" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>
     <AvaloniaResource Include="Assets\NKExplorer.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="THIRD-PARTY-NOTICES.md" LogicalName="NKExplorer.THIRD-PARTY-NOTICES.md" />
   </ItemGroup>
 
   <ItemGroup>

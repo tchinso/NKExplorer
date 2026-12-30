@@ -1,0 +1,50 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="NKExplorer.UI.ArchiveCheckWindow"
+        Title="압축파일 오류 검사"
+        Icon="avares://NKExplorer/Assets/NKExplorer.png"
+        Width="760" Height="500"
+        MinWidth="520" MinHeight="320"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False">
+  <Window.Styles>
+    <Style Selector="ListBoxItem">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+  </Window.Styles>
+  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="18,16,18,14">
+    <StackPanel Grid.Row="0">
+      <TextBlock Text="검사 폴더" Classes="hint" />
+      <TextBlock x:Name="FolderPathText" FontWeight="SemiBold" TextWrapping="Wrap" />
+      <TextBlock x:Name="CurrentPathText" Classes="hint" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
+    </StackPanel>
+
+    <StackPanel Grid.Row="1" Margin="0,10,0,8">
+      <ProgressBar x:Name="ScanProgress" IsIndeterminate="True" Height="4" MinHeight="4" Margin="0,0,0,8" />
+      <TextBlock x:Name="SummaryText" Text="검사 준비 중…" TextWrapping="Wrap" />
+    </StackPanel>
+
+    <ListBox x:Name="IssueList" Grid.Row="2" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+             AutomationProperties.Name="검사 문제 목록">
+      <ListBox.ItemTemplate>
+        <DataTemplate>
+          <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" Margin="4,4,4,6">
+            <TextBlock Grid.Column="0" Grid.RowSpan="2" Text="{Binding StatusText}"
+                       Foreground="{Binding StatusBrush}" FontWeight="SemiBold"
+                       Margin="0,0,10,0" VerticalAlignment="Top" />
+            <TextBlock Grid.Column="1" Text="{Binding Path}" FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Path}" />
+            <TextBlock Grid.Column="1" Grid.Row="1" Text="{Binding Reason}" TextWrapping="Wrap"
+                       Opacity="0.82" Margin="0,2,0,0" />
+          </Grid>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+
+    <TextBlock x:Name="NoteText" Grid.Row="3" Margin="0,10,0,10"
+               Text="압축을 해제하거나 본문 CRC를 검사하지 않습니다."
+               Classes="hint" TextWrapping="Wrap" />
+    <Button x:Name="ActionButton" Grid.Row="4" Content="취소" MinWidth="88"
+            HorizontalAlignment="Right" Click="OnActionClick" />
+  </Grid>
+</Window>

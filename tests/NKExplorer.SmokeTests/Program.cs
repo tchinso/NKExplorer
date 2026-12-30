@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -11,6 +12,7 @@ using Avalonia.VisualTree;
 using NKExplorer.Configuration;
 using NKExplorer.UI;
 using NKExplorer.Core;
+using NKExplorer.FileOperations;
 using NKExplorer.Media;
 using NKExplorer.Shell;
 using Button = Avalonia.Controls.Button;
@@ -23,8 +25,20 @@ internal static class Program
     private const string SandboxPrefix = "NKExplorer-SmokeTests-";
     private static bool backgroundTestMayBeRunning;
 
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
+        if (TransferWorker.IsWorkerInvocation(args))
+            return TransferWorker.Run();
+        if (args.Length == 2 && args[0] == "--nk-transfer-parent")
+        {
+            // Test helper only: keeps a requesting parent alive so another test
+            // can kill it while its independent transfer worker continues.
+            TransferRequest request = JsonSerializer.Deserialize<TransferRequest>(
+                File.ReadAllText(args[1]), TransferJson.Protocol)!;
+            _ = TransferWorker.ExecuteAsync(request).GetAwaiter().GetResult();
+            Thread.Sleep(Timeout.Infinite);
+        }
+
         Console.OutputEncoding = Encoding.UTF8;
         string temporaryDirectory = Path.GetFullPath(Path.GetTempPath());
         string sandboxName = SandboxPrefix + Guid.NewGuid().ToString("N");
@@ -42,6 +56,7 @@ internal static class Program
                 ("Media column sorting", TestMediaColumnSorting),
                 ("Recursive directory index", TestDirectoryIndex),
                 ("Index session cache and invalidation", TestDirectoryIndexCache),
+                ("Retained index roots, exclusions and lifetimes", IndexRetentionTests.TestNestedRootsAndLifetimes),
                 ("NTFS acceleration strategy", _ => { NtfsIndexTests.TestIndexStrategy(); return Task.CompletedTask; }),
                 ("NTFS USN and layout parsing", _ => { NtfsIndexTests.TestNtfsVolumeParsing(); return Task.CompletedTask; }),
                 ("NTFS volume pass and fallback", NtfsIndexTests.TestVolumeFallback),
@@ -58,13 +73,29 @@ internal static class Program
                 ("Split workspace drop policy and layouts", SplitViewTests.TestDropPolicy),
                 ("Windows Shell copy, move and rename", TestShellFileOperations),
                 ("Windows Shell long-path copy capability", TestLongPathShellCopy),
+                ("Transfer coordinator close and concurrency rules", _ => TransferTests.TestCoordinator()),
+                ("Transfer journals and worker process", TransferTests.TestJournalAndWorker),
+                ("Long-path staged copy and cleanup", TransferTests.TestLongPathStaging),
+                ("Transfer worker survives requesting parent exit", TransferTests.TestParentExitDoesNotStopTransfer),
+                ("Archive structure inspection", ArchiveInspectionTests.TestFormatsAndFixtures),
+                ("Archive resolution and recursive scan", ArchiveScanTests.TestResolutionAndScan),
+                ("NKHash and file/folder verification", VerificationTests.TestNkHashAndService),
                 ("Unicode image metadata and thumbnails", TestImageMetadataAndThumbnails),
                 ("Optional Windows audio and video samples", TestOptionalWindowsMediaSamples),
                 ("Windows shell icons for files and folders", TestShellIcons),
                 ("Avalonia file list, icons, views and quick navigation", TestAvaloniaFileList)
             };
+            IEnumerable<(string Name, Func<string, Task> Run)> selectedCases = cases;
+            if (args.Length == 2 && args[0] == "--only")
+                selectedCases = cases.Where(item => item.Name.Contains(args[1], StringComparison.OrdinalIgnoreCase));
+            var runCases = selectedCases.ToArray();
+            if (runCases.Length == 0)
+            {
+                Console.Error.WriteLine("No smoke test name matched the --only filter.");
+                return 1;
+            }
             int failures = 0;
-            foreach ((string name, Func<string, Task> run) in cases)
+            foreach ((string name, Func<string, Task> run) in runCases)
             {
                 try
                 {
@@ -78,7 +109,7 @@ internal static class Program
                 }
             }
 
-            Console.WriteLine($"{cases.Length - failures}/{cases.Length} tests passed.");
+            Console.WriteLine($"{runCases.Length - failures}/{runCases.Length} tests passed.");
             return failures == 0 ? 0 : 1;
         }
         finally
@@ -483,12 +514,14 @@ internal static class Program
         DirectoryIndexSnapshot snapshot = await service.BuildAsync(root);
 
         int builds = 0;
+        int snapshotsPublished = 0;
         var cache = new DirectoryIndexCache(action => action(),
-            (path, progress, token) =>
+            async (path, progress, token) =>
             {
                 Interlocked.Increment(ref builds);
-                return Task.FromResult(snapshot);
+                return await service.BuildAsync(path, progress, token);
             }) { };
+        cache.SnapshotsChanged += () => snapshotsPublished++;
         try
         {
             Check(builds == 0 && cache.FindFor(root) is null && cache.GetFolderSize(child) is null,
@@ -503,14 +536,45 @@ internal static class Program
             Check(cache.LastResult is { Outcome: DirectoryIndexOutcome.Completed, MissingCount: 0, PointInTime: false },
                 "A successful index did not report completion.");
             Check(cache.IsPointInTime(root) == false, "A watched index was reported as point-in-time.");
+            DirectoryIndexSnapshot firstPublished = cache.FindFor(root)!;
 
-            // A published root is discarded when a change below it is observed.
+            // A change keeps the finished snapshot searchable and marks the root stale.
             await File.WriteAllBytesAsync(Path.Combine(child, "three.txt"), new byte[5]);
-            bool invalidated = await WaitForAsync(() => cache.FindFor(root) is null &&
-                cache.LastResult?.Outcome == DirectoryIndexOutcome.Invalidated, TimeSpan.FromSeconds(15));
-            Check(invalidated, "A changed indexed folder was not invalidated.");
-            Check(cache.GetFolderSize(child) is null && cache.WasInvalidatedUnder(child),
-                "An invalidated index kept folder totals or forgot the invalidation.");
+            bool stale = await WaitForAsync(() => cache.IsStaleFor(root), TimeSpan.FromSeconds(15));
+            Check(stale && ReferenceEquals(cache.FindFor(root), firstPublished) &&
+                cache.GetFolderSize(root) == 7 && cache.GetFolderSize(child) == 4,
+                "A changed indexed folder lost its finished snapshot, totals or stale marker.");
+            Check(cache.GetFolderSize(root) == 7 && builds == 1 && snapshotsPublished == 1,
+                "Watching a change replaced the snapshot or started an automatic rebuild.");
+
+            // Further watcher events for the same generation must not re-publish or remove it.
+            await File.WriteAllBytesAsync(Path.Combine(child, "four.txt"), new byte[2]);
+            await Task.Delay(350);
+            Check(cache.IsStaleFor(child) && ReferenceEquals(cache.FindFor(root), firstPublished) &&
+                builds == 1 && snapshotsPublished == 1,
+                "Repeated watcher events republished or dropped the stale snapshot.");
+
+            // A successful manual re-index replaces the snapshot and clears the stale state.
+            // The fixture changes files immediately before this rebuild; disable only the
+            // new job's watcher so a delayed directory timestamp cannot cancel the test.
+            DirectoryIndexCache.WatcherDisabledForTests = true;
+            bool rebuilt;
+            try
+            {
+                cache.Toggle(root, null);
+                rebuilt = await WaitForAsync(() => !cache.IsRunning && !cache.IsStaleFor(root) &&
+                    cache.GetFolderSize(root) == 14, TimeSpan.FromSeconds(20));
+            }
+            finally
+            {
+                DirectoryIndexCache.WatcherDisabledForTests = false;
+            }
+            Check(rebuilt && builds == 2 && snapshotsPublished == 2 &&
+                cache.FindFor(root) is { } refreshed && !ReferenceEquals(refreshed, firstPublished) &&
+                refreshed.Search(child, "four", showHidden: false).Any(),
+                $"A successful re-index did not publish the new snapshot or clear the stale state: rebuilt={rebuilt}, " +
+                $"builds={builds}, published={snapshotsPublished}, running={cache.IsRunning}, stale={cache.IsStaleFor(root)}, " +
+                $"size={cache.GetFolderSize(root)}, result={cache.LastResult}");
         }
         finally
         {
@@ -523,7 +587,9 @@ internal static class Program
         try
         {
             var pointInTimeCache = new DirectoryIndexCache(action => action(),
-                (path, progress, token) => Task.FromResult(snapshot));
+                async (path, progress, token) => await service.BuildAsync(path, progress, token));
+            int pointInTimePublished = 0;
+            pointInTimeCache.SnapshotsChanged += () => pointInTimePublished++;
             try
             {
                 pointInTimeCache.Toggle(root, null);
@@ -531,10 +597,13 @@ internal static class Program
                     pointInTimeCache.FindFor(root) is not null, TimeSpan.FromSeconds(20));
                 Check(ready && pointInTimeCache.IsPointInTime(root),
                     "A location without a watcher was not reported as point-in-time.");
-                pointInTimeCache.InvalidatePointInTime(child);
-                Check(pointInTimeCache.FindFor(root) is null &&
-                    pointInTimeCache.LastResult?.Outcome == DirectoryIndexOutcome.Invalidated,
-                    "A manual refresh did not invalidate the point-in-time snapshot.");
+                DirectoryIndexSnapshot retained = pointInTimeCache.FindFor(root)!;
+                pointInTimeCache.MarkPointInTimeStale(child);
+                Check(pointInTimeCache.IsStaleFor(root) && pointInTimeCache.IsStaleFor(child) &&
+                    ReferenceEquals(pointInTimeCache.FindFor(root), retained) &&
+                    pointInTimeCache.GetFolderSize(child) == 11 && pointInTimeCache.LastResult?.Outcome == DirectoryIndexOutcome.Completed &&
+                    pointInTimePublished == 1,
+                    "A manual refresh dropped or replaced the point-in-time snapshot instead of marking it stale.");
             }
             finally
             {
@@ -602,6 +671,10 @@ internal static class Program
             cancelCache.Toggle(root, null);
             Check(await WaitForAsync(() => !cancelCache.IsRunning && cancelCache.FindFor(root) is not null,
                 TimeSpan.FromSeconds(20)), "The first index was not published.");
+            cancelCache.MarkPathsChanged([Path.Combine(root, "one.txt")]);
+            Check(cancelCache.IsStaleFor(root) && cancelCache.FindFor(root) is not null &&
+                cancelCache.GetFolderSize(root) == 7,
+                "Marking a path stale lost the existing snapshot or totals.");
             cancelCache.Toggle(root, null);
             Check(await WaitForAsync(() => slowBuilds == 2 && cancelCache.IsRunning, TimeSpan.FromSeconds(10)),
                 "The reindex did not start.");
@@ -609,11 +682,74 @@ internal static class Program
             Check(await WaitForAsync(() => !cancelCache.IsRunning &&
                 cancelCache.LastResult?.Outcome == DirectoryIndexOutcome.Cancelled, TimeSpan.FromSeconds(20)),
                 "Cancelling the reindex did not settle.");
-            Check(cancelCache.FindFor(root) is not null, "Cancelling a reindex discarded the previous snapshot.");
+            Check(cancelCache.FindFor(root) is not null && cancelCache.IsStaleFor(root) &&
+                cancelCache.GetFolderSize(root) == 7,
+                "Cancelling a reindex discarded the previous snapshot or cleared its stale state.");
         }
         finally
         {
             cancelCache.Dispose();
+        }
+
+        // A failed reindex keeps the stale snapshot available for searching.
+        int failureBuilds = 0;
+        var failureCache = new DirectoryIndexCache(action => action(), async (path, progress, token) =>
+        {
+            if (Interlocked.Increment(ref failureBuilds) == 1)
+                return await service.BuildAsync(path, progress, token);
+            throw new IOException("simulated index failure");
+        });
+        try
+        {
+            failureCache.Toggle(root, null);
+            Check(await WaitForAsync(() => !failureCache.IsRunning && failureCache.FindFor(root) is not null,
+                TimeSpan.FromSeconds(20)), "The failure-test index was not published.");
+            failureCache.MarkPathsChanged([Path.Combine(root, "one.txt")]);
+            failureCache.Toggle(root, null);
+            Check(await WaitForAsync(() => !failureCache.IsRunning &&
+                failureCache.LastResult?.Outcome == DirectoryIndexOutcome.Failed, TimeSpan.FromSeconds(20)),
+                "The failing reindex did not settle as failed.");
+            Check(failureCache.FindFor(root) is not null && failureCache.IsStaleFor(root) &&
+                failureCache.GetFolderSize(child) == 11,
+                "A failed reindex discarded the previous stale snapshot.");
+        }
+        finally
+        {
+            failureCache.Dispose();
+        }
+
+        // A change observed during a manual rebuild leaves the previous snapshot stale.
+        int changingBuilds = 0;
+        var changingGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changingCache = new DirectoryIndexCache(action => action(), async (path, progress, token) =>
+        {
+            if (Interlocked.Increment(ref changingBuilds) == 1)
+                return await service.BuildAsync(path, progress, token);
+            await changingGate.Task;
+            return await service.BuildAsync(path, progress, token);
+        });
+        try
+        {
+            changingCache.Toggle(root, null);
+            Check(await WaitForAsync(() => !changingCache.IsRunning && changingCache.FindFor(root) is not null,
+                TimeSpan.FromSeconds(20)), "The changing-build index was not published.");
+            DirectoryIndexSnapshot beforeChange = changingCache.FindFor(root)!;
+            changingCache.Toggle(root, null);
+            Check(await WaitForAsync(() => changingBuilds == 2 && changingCache.IsRunning, TimeSpan.FromSeconds(10)),
+                "The changing-build reindex did not start.");
+            changingCache.MarkPathsChanged([Path.Combine(root, "one.txt")]);
+            changingGate.SetResult();
+            Check(await WaitForAsync(() => !changingCache.IsRunning &&
+                changingCache.LastResult?.Outcome == DirectoryIndexOutcome.Changed, TimeSpan.FromSeconds(20)),
+                "A change during the rebuild did not cancel its publication.");
+            Check(ReferenceEquals(changingCache.FindFor(root), beforeChange) && changingCache.IsStaleFor(root) &&
+                changingCache.GetFolderSize(root) == 14,
+                "A change during rebuild replaced or dropped the previous snapshot.");
+        }
+        finally
+        {
+            changingGate.TrySetResult();
+            changingCache.Dispose();
         }
 
         // Only three roots are kept, most recent first.
@@ -1556,13 +1692,14 @@ internal static class Program
                         Directory.CreateDirectory(indexChild);
                         await File.WriteAllBytesAsync(Path.Combine(indexRoot, "root.txt"), new byte[1]);
                         await File.WriteAllBytesAsync(Path.Combine(indexChild, "child.txt"), new byte[5]);
-                        DirectoryIndexSnapshot indexed = await new DirectoryIndexService().BuildAsync(indexRoot);
+                        var indexService = new DirectoryIndexService();
                         int indexBuilds = 0;
+                        DirectoryIndexCache.WatcherDisabledForTests = true;
                         var indexCache = new DirectoryIndexCache(action => Dispatcher.UIThread.Post(action),
-                            (path, progress, token) =>
+                            async (path, progress, token) =>
                             {
                                 Interlocked.Increment(ref indexBuilds);
-                                return Task.FromResult(indexed);
+                                return await indexService.BuildAsync(path, progress, token);
                             });
                         ExplorerTab? indexTab = null;
                         Window? indexWindow = null;
@@ -1599,29 +1736,75 @@ internal static class Program
                             Dispatcher.UIThread.RunJobs();
                             Check(indexTab.Error is null, "Reloading did not recover from the failed navigation.");
 
+                            await Task.Delay(300);
                             indexCache.Toggle(indexRoot, indexTab);
-                            Check(await WaitForAsync(() => !indexCache.IsRunning &&
-                                indexCache.FindFor(indexRoot) is not null, TimeSpan.FromSeconds(20)),
-                                "The UI index was not published.");
+                            bool uiIndexReady = await WaitForAsync(() => !indexCache.IsRunning &&
+                                indexCache.FindFor(indexRoot) is not null, TimeSpan.FromSeconds(20));
+                            Check(uiIndexReady, "The UI index was not published: " +
+                                $"running={indexCache.IsRunning}, root={indexCache.FindFor(indexRoot)?.Root}, result={indexCache.LastResult}");
                             Check(await WaitForAsync(() => indexTab.ItemCount == 1 &&
                                 indexTab.Preview.AllEntries.Any(preview => preview.Entry.Name == "child.txt"),
                                 TimeSpan.FromSeconds(10)), "A finished index was not applied to the active search.");
                             Check(indexBuilds == 1, $"The index builder ran {indexBuilds} times instead of once.");
 
+                            // The index stays searchable when the tree changes; selection and
+                            // filter survive watcher refreshes and F5 until the user re-indexes.
+                            indexTab.SelectAll();
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.SelectedCount == 1, "The recursive result could not be selected.");
+                            string newChildPath = Path.Combine(indexChild, "new-child.txt");
+                            await File.WriteAllBytesAsync(newChildPath, new byte[7]);
+                            indexCache.MarkPathsChanged([newChildPath]);
+                            Check(await WaitForAsync(() => indexCache.IsStaleFor(indexRoot), TimeSpan.FromSeconds(15)),
+                                "A change below the indexed folder did not mark the index stale.");
+                            await Task.Delay(650);
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.Filter == "child" && indexTab.ItemCount == 1 && indexTab.SelectedCount == 1 &&
+                                indexTab.Preview.AllEntries.Single().Entry.Name == "child.txt",
+                                "A changed index dropped search results, filter or selection before re-indexing.");
+                            await indexTab.RefreshAsync();
+                            Dispatcher.UIThread.RunJobs();
+                            Check(indexTab.Filter == "child" && indexTab.ItemCount == 1 && indexTab.SelectedCount == 1 &&
+                                indexCache.FindFor(indexRoot) is not null && indexCache.IsStaleFor(indexRoot),
+                                "F5 cleared the stale search result, filter or selection.");
+
+                            string indexedChildFile = Path.Combine(indexChild, "child.txt");
+                            Check(indexCache.ExcludeIndexPath(indexChild, true) &&
+                                await WaitForAsync(() => indexTab.ItemCount == 0, TimeSpan.FromSeconds(10)),
+                                "A confirmed-gone folder was not hidden from stale search results.");
+                            Check(indexCache.UnexcludeIndexPath(indexChild, true) &&
+                                await WaitForAsync(() => indexTab.ItemCount == 1, TimeSpan.FromSeconds(10)),
+                                "Restoring the folder did not bring its indexed result back.");
+                            Check(indexCache.ExcludeIndexPath(indexedChildFile, false) &&
+                                await WaitForAsync(() => indexTab.ItemCount == 0, TimeSpan.FromSeconds(10)),
+                                "A confirmed-gone file was not hidden from stale search results.");
+                            Check(indexCache.UnexcludeIndexPath(indexedChildFile, false) &&
+                                await WaitForAsync(() => indexTab.ItemCount == 1, TimeSpan.FromSeconds(10)),
+                                "Restoring the file did not bring its indexed result back.");
+
+                            indexCache.Toggle(indexRoot, indexTab);
+                            Check(await WaitForAsync(() => !indexCache.IsRunning && !indexCache.IsStaleFor(indexRoot) &&
+                                indexTab.ItemCount == 2 &&
+                                indexTab.Preview.AllEntries.Any(preview => preview.Entry.Name == "new-child.txt"),
+                                TimeSpan.FromSeconds(20)),
+                                "Re-indexing did not add the new file, clear the stale state and reapply the search.");
+                            Check(indexBuilds == 2, $"The UI re-index ran {indexBuilds} times instead of twice.");
+
                             await indexTab.SetFilterAsync(string.Empty);
                             Dispatcher.UIThread.RunJobs();
                             Check(indexTab.ItemCount == 2, "Clearing the search did not return the direct listing.");
                             EntryPreview folderPreview = indexTab.Preview.AllEntries.Single(preview => preview.Entry.IsDirectory);
-                            Check(folderPreview.SizeText == Formatting.Size(5),
-                                $"The indexed folder showed '{folderPreview.SizeText}' instead of 5 B.");
-                            Check(folderPreview.DetailText.Contains(Formatting.Size(5), StringComparison.Ordinal),
+                            Check(folderPreview.SizeText == Formatting.Size(12),
+                                $"The indexed folder showed '{folderPreview.SizeText}' instead of 12 B.");
+                            Check(folderPreview.DetailText.Contains(Formatting.Size(12), StringComparison.Ordinal),
                                 "The tile detail did not include the folder total.");
-                            Check(indexCache.GetFolderSize(indexRoot) == 6,
+                            Check(indexCache.GetFolderSize(indexRoot) == 13,
                                 "The current folder total was not available.");
-                            Check(indexBuilds == 1, "Browsing an indexed folder started another build.");
+                            Check(indexBuilds == 2, "Browsing an indexed folder started another build.");
                         }
                         finally
                         {
+                            DirectoryIndexCache.WatcherDisabledForTests = false;
                             indexCache.Dispose();
                             try { indexWindow?.Close(); } catch (Exception) { }
                             indexTab?.Dispose();
@@ -1722,6 +1905,9 @@ internal static class Program
                         await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);
                         await SplitViewTests.RunSplitViewUiTests(sandbox);
+                        await IndexRetentionTests.TestMainWindowSplitStaleButton(sandbox);
+                        await ArchiveCheckUiTests.RunAsync(sandbox);
+                        await VerificationUiTests.RunAsync(sandbox);
                     }
                     catch (Exception error)
                     {
@@ -1945,6 +2131,25 @@ internal static class Program
     /// <summary>Verifies the star tree, toggles, synchronization and command separation without a shell.</summary>
     private static void TestContextMenuFavorites()
     {
+        Check(ContextMenuFavorites.IdForLabel(ContextMenuFavorites.VerifyLabel) == ContextMenuFavorites.VerifyId &&
+            ContextMenuFavorites.LabelForId(ContextMenuFavorites.VerifyId) == ContextMenuFavorites.VerifyLabel &&
+            ContextMenuFavorites.IsBuiltIn(ContextMenuFavorites.VerifyId) &&
+            ContextMenuFavorites.IsBuiltIn("label:/" + ContextMenuFavorites.ArchiveCheckLabel) &&
+            ContextMenuFavorites.IsBuiltIn("label:/" + ContextMenuFavorites.VerifyFileLabel) &&
+            ContextMenuFavorites.IsBuiltIn("label:/" + ContextMenuFavorites.VerifyFolderLabel),
+            "The verification submenu and its children were not registered as fixed built-in menu items.");
+        List<string> defaultOrder = ContextMenuFavorites.CompleteOrder(null, null);
+        Check(defaultOrder.IndexOf("app:paste") < defaultOrder.IndexOf(ContextMenuFavorites.VerifyId) &&
+            defaultOrder.IndexOf(ContextMenuFavorites.VerifyId) < defaultOrder.IndexOf("app:more") &&
+            defaultOrder.IndexOf("app:more") < defaultOrder.IndexOf("app:original"),
+            "The verification built-in was not placed after Paste and before the two menu gateways.");
+        List<string> configuredOrder = ContextMenuFavorites.CompleteOrder(
+            ["app:paste", "app:undo-move", "app:more", "app:original"], []);
+        Check(configuredOrder.IndexOf("app:paste") < configuredOrder.IndexOf("app:undo-move") &&
+            configuredOrder.IndexOf("app:undo-move") < configuredOrder.IndexOf(ContextMenuFavorites.VerifyId) &&
+            configuredOrder.IndexOf(ContextMenuFavorites.VerifyId) < configuredOrder.IndexOf("app:more") &&
+            configuredOrder.IndexOf("app:more") < configuredOrder.IndexOf("app:original"),
+            "Adding the verification built-in disturbed saved menu positions or the terminal gateways.");
         ShellMenuEntry Leaf(string key, string text, uint command, bool enabled = true, bool check = false) =>
             new(key, text, command, enabled, check, Array.Empty<ShellMenuEntry>());
 

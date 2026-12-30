@@ -1,5 +1,6 @@
 using Avalonia;
 using NKExplorer.Configuration;
+using NKExplorer.FileOperations;
 using NKExplorer.Shell;
 
 namespace NKExplorer;
@@ -9,6 +10,14 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        // The copy/move worker is an internal mode of this same executable.
+        // It must run before settings, elevation or Avalonia are initialized.
+        if (TransferWorker.IsWorkerInvocation(args))
+        {
+            Environment.ExitCode = TransferWorker.Run();
+            return;
+        }
+
         // Retired --nk-* helpers must never fall through to a normal window.
         if (IsUnsupportedInternalCommand(args))
         {

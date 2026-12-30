@@ -517,6 +517,25 @@
   <Style Selector="Button.icon.selected Path">
     <Setter Property="Stroke" Value="{DynamicResource AccentBrush}" />
   </Style>
+  <!-- A changed index stays searchable; its button turns red until re-indexed. -->
+  <Style Selector="Button.icon.stale /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#C62828" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
+  <Style Selector="Button.icon.stale:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#B71C1C" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
+  <Style Selector="Button.icon.stale:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#991B1B" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
+  <Style Selector="Button.icon.stale Path">
+    <Setter Property="Stroke" Value="White" />
+  </Style>
+  <Style Selector="Button.icon.stale:pointerover Path">
+    <Setter Property="Stroke" Value="White" />
+  </Style>
   <Style Selector="GridSplitter.splitter">
     <Setter Property="Background" Value="{DynamicResource PanelBorderBrush}" />
   </Style>

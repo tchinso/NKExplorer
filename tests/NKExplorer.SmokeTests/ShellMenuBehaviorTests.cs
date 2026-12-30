@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using NKExplorer.Configuration;
 using NKExplorer.Shell;
 using NKExplorer.UI;
 using static NKExplorer.SmokeTests.Program;
@@ -85,6 +86,46 @@ internal static class ShellMenuBehaviorTests
         Check(calls == 111, "An available paste or undo command did not invoke its action.");
 
         List<MenuItem> orderedShellItems = builder.Build([Leaf("verb:print", "인쇄", 5)]);
+        int archiveClicks = 0;
+        var archiveHost = new MenuItem();
+        ShellContextMenu.FillLoaded(archiveHost.Items,
+            [new ShellContextAppCommand(ContextMenuFavorites.ArchiveCheckLabel, () => archiveClicks++,
+                Tag: ContextMenuFavorites.ArchiveCheckId)],
+            orderedShellItems, null);
+        MenuItem archiveItem = archiveHost.Items.OfType<MenuItem>().First();
+        Check(archiveItem.Header is string header && header == ContextMenuFavorites.ArchiveCheckLabel &&
+            archiveItem.Tag is "app:check-archives" && archiveHost.Items[1] is Separator &&
+            archiveHost.Items.OfType<MenuItem>().Any(item => item.Tag is "app:more") &&
+            archiveHost.Items.OfType<MenuItem>().Last().Tag is "app:original",
+            "The archive check command did not use the existing app menu presentation and gateway order.");
+        archiveItem.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+        Check(archiveClicks == 1, "The archive check menu command did not invoke its action exactly once.");
+
+        int folderClicks = 0;
+        var verifyHost = new MenuItem();
+        ShellContextAppCommand verification = ShellContextAppCommand.Submenu(ContextMenuFavorites.VerifyLabel,
+        [
+            new ShellContextAppCommand(ContextMenuFavorites.VerifyFolderLabel, () => folderClicks++,
+                Tag: ContextMenuFavorites.VerifyFolderId),
+            new ShellContextAppCommand(ContextMenuFavorites.ArchiveCheckLabel, () => archiveClicks++,
+                Tag: ContextMenuFavorites.ArchiveCheckId)
+        ], ContextMenuFavorites.VerifyId);
+        ShellContextMenu.FillLoaded(verifyHost.Items, [verification], orderedShellItems, null);
+        MenuItem verifyItem = verifyHost.Items.OfType<MenuItem>().First();
+        Check(verifyItem.Header is ContextMenuFavorites.VerifyLabel && verifyItem.Tag is ContextMenuFavorites.VerifyId &&
+            verifyItem.Items.Count == 2 && verifyItem.Items.OfType<Separator>().Count() == 0 &&
+            verifyItem.Items[0] is MenuItem { Header: ContextMenuFavorites.VerifyFolderLabel,
+                Tag: ContextMenuFavorites.VerifyFolderId } &&
+            verifyItem.Items[1] is MenuItem { Header: ContextMenuFavorites.ArchiveCheckLabel,
+                Tag: ContextMenuFavorites.ArchiveCheckId } &&
+            verifyHost.Items[1] is Separator,
+            "The verification submenu did not present its two child commands in order without an inner separator.");
+        var verifyFolderChild = (MenuItem)verifyItem.Items[0]!;
+        var verifyArchiveChild = (MenuItem)verifyItem.Items[1]!;
+        verifyFolderChild.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+        verifyArchiveChild.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+        Check(folderClicks == 1 && archiveClicks == 2,
+            "A verification submenu command did not invoke its own action exactly once.");
         ShellContextMenu.FillLoaded(host.Items, available, orderedShellItems,
             ["app:original", "verb:print", "app:paste", "app:undo-delete", "app:more", "app:undo-rename"]);
         Check(host.Items.OfType<MenuItem>().Select(item => item.Header?.ToString()).SequenceEqual(

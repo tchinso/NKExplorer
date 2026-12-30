@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
 {
     private readonly UserSettings settings;
     private readonly SettingsStore settingsStore;
+    private readonly string? transferJournalDirectory;
     private readonly List<ExplorerWorkspace> workspaces = [];
     private readonly DispatcherTimer filterTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
     private ExplorerTab? filterTargetTab;
@@ -40,6 +41,14 @@ public sealed partial class MainWindow : Window
     private bool initialTabOpened;
     private bool openingExplorer;
     private bool closing;
+    private bool allowClose;
+    private TransferCoordinator transferCoordinator = null!;
+    private ArchiveCheckWindow? archiveCheckWindow;
+    private Task? archiveCheckTask;
+    private int archiveCheckRequestVersion;
+    private VerificationWindow? verificationWindow;
+    private Task? verificationTask;
+    private int verificationRequestVersion;
     private bool settingsSaveWarningShown;
     private bool recentSaveWarningShown;
     private Exception? settingsSaveFailure;
@@ -55,11 +64,15 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>Creates a window using settings already loaded by the startup path, avoiding a second read.</summary>
-    internal MainWindow(string? initialPath, SettingsStore? settingsStore, UserSettings? preloadedSettings)
+    internal MainWindow(string? initialPath, SettingsStore? settingsStore, UserSettings? preloadedSettings,
+        string? transferJournalDirectory = null)
     {
         this.initialPath = initialPath;
         this.settingsStore = settingsStore ?? new SettingsStore();
+        this.transferJournalDirectory = transferJournalDirectory;
         InitializeComponent();
+        transferCoordinator = new TransferCoordinator(ExecuteTransferAsync, ConfirmBusyCloseAsync,
+            CloseAfterTransfers);
         settings = preloadedSettings ?? this.settingsStore.Load();
         AppearanceResources.Apply(this, settings);
         AppearanceResources.ApplyAreaBackgrounds(this, settings);
@@ -119,6 +132,12 @@ public sealed partial class MainWindow : Window
     /// <summary>Exposes the in-memory preferences to the smoke tests only.</summary>
     internal UserSettings SettingsForTests => settings;
 
+    internal TransferCoordinator TransferCoordinator => transferCoordinator;
+
+    internal ArchiveCheckWindow? ArchiveCheckWindowForTests => archiveCheckWindow;
+
+    internal VerificationWindow? VerificationWindowForTests => verificationWindow;
+
     internal IReadOnlyList<string> RecentItems => recentDirectories.Items;
 
     internal bool RecentExpanded => recentExpanded;
@@ -171,6 +190,28 @@ public sealed partial class MainWindow : Window
 
         if (ActiveTab is { CurrentPath: null } failed)
             await failed.NavigateAsync(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        await ShowTransferRecoveryAsync();
+    }
+
+    /// <summary>Shows unconfirmed records left by earlier processes after the initial folder is visible.</summary>
+    private async Task ShowTransferRecoveryAsync()
+    {
+        try
+        {
+            string directory = transferJournalDirectory ?? TransferJournal.DefaultDirectory;
+            IReadOnlyList<TransferRecoveryIssue> issues = await Task.Run(
+                () => TransferJournal.FindIncomplete(directory));
+            if (issues.Count == 0 || closing) return;
+            bool acknowledged = await Dialogs.ShowTransferRecoveryAsync(this, issues);
+            if (!acknowledged) return;
+            foreach (TransferRecoveryIssue issue in issues)
+                TransferJournal.TryAcknowledge(issue);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException
+            or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
+        {
+            // Recovery must never prevent the window from opening.
+        }
     }
 
     internal async Task<ExplorerWorkspace> AddTabAsync(string? path)
@@ -439,11 +480,15 @@ public sealed partial class MainWindow : Window
         bool pathReady = tab?.CurrentPath is not null && tab.IsLoading == false;
         bool indexRunning = indexCache.IsRunning;
         bool indexRunningHere = tab?.CurrentPath is { } indexPath && indexCache.IsRunningForRoot(indexPath);
+        bool indexStale = indexCache.IsStaleFor(tab?.CurrentPath);
         OpenExplorerButton.IsEnabled = pathReady && !openingExplorer;
         FavoriteButton.IsEnabled = pathReady;
         IndexButton.IsEnabled = pathReady && (!indexRunning || indexRunningHere);
         FavoriteButton.Classes.Set("starred", tab?.CurrentPath is { } path && IsFavorite(path));
-        ToolTip.SetTip(IndexButton, IndexButtonTip(tab, indexRunning, indexRunningHere));
+        IndexButton.Classes.Set("stale", indexStale);
+        string indexTip = IndexButtonTip(tab, indexRunning, indexRunningHere);
+        ToolTip.SetTip(IndexButton, indexTip);
+        AutomationProperties.SetName(IndexButton, indexTip);
         StatusText.Text = ComposeStatus(tab);
         SortStatusText.Text = tab is null ? string.Empty :
             $"{tab.SortColumn switch { 1 => "수정한 날짜", 2 => "유형", 3 => "크기", 4 => "해상도", 5 => "재생 시간", _ => "이름" }} 기준 {(tab.SortDescending ? "내림차순" : "오름차순")}" +
@@ -492,8 +537,6 @@ public sealed partial class MainWindow : Window
                     parts.Add($"접근 불가 폴더 {snapshot.InaccessibleDirectoryCount:N0}개");
                 if (indexCache.IsPointInTime(path)) parts.Add("완료 시점 스냅샷");
             }
-            else if (indexCache.WasInvalidatedUnder(path))
-                parts.Add("변경 감지됨 · 다시 인덱싱 필요");
 
             if (indexCache.LastResult is { } result &&
                 DirectoryIndexCache.IsUnderOrEqual(path, result.Root))
@@ -514,11 +557,12 @@ public sealed partial class MainWindow : Window
         if (runningHere) return "이 폴더 인덱싱 취소";
         if (running) return "다른 폴더를 인덱싱하는 중";
         if (tab?.CurrentPath is not { } path) return "폴더를 연 뒤 인덱싱할 수 있습니다";
+        if (indexCache.IsStaleFor(path))
+            return "변경 감지됨 · 기존 인덱스로 검색 중 · 클릭하여 다시 인덱싱";
         if (indexCache.FindFor(path) is { } snapshot)
             return snapshot.InaccessibleDirectoryCount > 0
                 ? $"이 폴더 다시 인덱싱 (접근 불가 폴더 {snapshot.InaccessibleDirectoryCount:N0}개)"
                 : "이 폴더 다시 인덱싱";
-        if (indexCache.WasInvalidatedUnder(path)) return "변경 감지됨 · 이 폴더 다시 인덱싱";
         if (indexCache.LastResult is { Outcome: DirectoryIndexOutcome.Failed, Message: not null } failure &&
             DirectoryIndexCache.IsUnderOrEqual(path, failure.Root))
             return $"인덱싱 실패: {failure.Message}";
@@ -732,6 +776,8 @@ public sealed partial class MainWindow : Window
         if (tab.CurrentPath is null) return;
         IReadOnlyList<FileEntry> selectedEntries = tab.SelectedLiveEntries();
         string[] selection = selectedEntries.Select(entry => entry.FullPath).ToArray();
+        if (!request.Background && selectedEntries.Count > 0 &&
+            !EnsureEntriesAvailable(selectedEntries, "메뉴에서 작업할")) return;
         if (!request.Background && selection.Length > 1 && HasDifferentParents(selection))
         {
             // The Windows shell menu can only host siblings; tell the user instead
@@ -747,6 +793,8 @@ public sealed partial class MainWindow : Window
             : selectedEntries.Where(entry => entry.IsDirectory).Select(entry => entry.FullPath).ToArray();
         if (BuildFolderOpenCommands(workspace, tab, request.Background, selectedEntries) is { } folderCommands)
             appCommands.AddRange(folderCommands);
+        if (BuildVerificationCommand(tab, request.Background, selectedEntries) is { } verificationCommand)
+            appCommands.Add(verificationCommand);
         if (request.Background)
         {
             bool canPaste;
@@ -802,6 +850,154 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Builds the single root "검증" submenu. A file gets only the file
+    /// comparison command; a folder gets the folder comparison command first and
+    /// the renamed archive error check second.
+    /// </summary>
+    internal ShellContextAppCommand? BuildVerificationCommand(ExplorerTab tab, bool background,
+        IReadOnlyList<FileEntry> selectedEntries)
+    {
+        if (background || selectedEntries.Count != 1 || tab.SelectedEntries().Count != 1) return null;
+        FileEntry entry = selectedEntries[0];
+        if (entry.IsDirectory)
+        {
+            ShellContextAppCommand? archiveCommand = BuildArchiveCheckCommand(tab, background, selectedEntries);
+            if (archiveCommand is null) return null;
+            var folderCheck = new ShellContextAppCommand(ContextMenuFavorites.VerifyFolderLabel,
+                () => RunVerificationCommand(tab, entry), Tag: ContextMenuFavorites.VerifyFolderId);
+            return ShellContextAppCommand.Submenu(ContextMenuFavorites.VerifyLabel,
+                [folderCheck, archiveCommand], ContextMenuFavorites.VerifyId);
+        }
+        var fileCheck = new ShellContextAppCommand(ContextMenuFavorites.VerifyFileLabel,
+            () => RunVerificationCommand(tab, entry), Tag: ContextMenuFavorites.VerifyFileId);
+        return ShellContextAppCommand.Submenu(ContextMenuFavorites.VerifyLabel,
+            [fileCheck], ContextMenuFavorites.VerifyId);
+    }
+
+    /// <summary>
+    /// The archive check is a default app command only for exactly one real folder
+    /// selected on that item, in single or split views and stale index searches.
+    /// </summary>
+    internal ShellContextAppCommand? BuildArchiveCheckCommand(ExplorerTab tab, bool background,
+        IReadOnlyList<FileEntry> selectedEntries)
+    {
+        if (background || selectedEntries.Count != 1 || !selectedEntries[0].IsDirectory ||
+            tab.SelectedEntries().Count != 1) return null;
+        FileEntry folder = selectedEntries[0];
+        return new ShellContextAppCommand(ContextMenuFavorites.ArchiveCheckLabel,
+            () => RunArchiveCheckCommand(tab, folder), Tag: ContextMenuFavorites.ArchiveCheckId);
+    }
+
+    private void RunArchiveCheckCommand(ExplorerTab tab, FileEntry folder)
+    {
+        if (tab.IsDisposed) return;
+        if (!EnsureEntriesAvailable([folder], "검사할")) return;
+        _ = ShowArchiveCheckAsync(folder.FullPath);
+    }
+
+    private void RunVerificationCommand(ExplorerTab tab, FileEntry entry)
+    {
+        if (tab.IsDisposed) return;
+        if (!EnsureEntriesAvailable([entry], "검사할")) return;
+        _ = PromptForVerificationAsync(entry.FullPath, entry.IsDirectory);
+    }
+
+    private async Task PromptForVerificationAsync(string source, bool isDirectory)
+    {
+        string? target = await VerificationPrompt.ShowAsync(this, source, isDirectory);
+        if (target is null || closing) return;
+        await ShowVerificationAsync(source, target, isDirectory);
+    }
+
+    internal void ShowArchiveCheck(string folder) => _ = ShowArchiveCheckAsync(folder);
+
+    internal void ShowVerification(string source, string target, bool isDirectory) =>
+        _ = ShowVerificationAsync(source, target, isDirectory);
+
+    /// <summary>
+    /// Opens one non-modal verification window. A running check is restored
+    /// rather than replaced; a finished window is replaced by the new check.
+    /// </summary>
+    internal async Task ShowVerificationAsync(string source, string target, bool isDirectory)
+    {
+        if (closing || string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(target)) return;
+        int version = ++verificationRequestVersion;
+        if (verificationWindow is { } existing)
+        {
+            if (existing.IsChecking)
+            {
+                if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+                existing.Activate();
+                existing.Focus();
+                return;
+            }
+            verificationWindow = null;
+            existing.Close();
+        }
+        if (verificationTask is { IsCompleted: false } previous)
+        {
+            try { await previous; }
+            catch (Exception) { }
+            if (closing || version != verificationRequestVersion) return;
+        }
+        if (verificationWindow is { IsChecking: true } alreadyOpen)
+        {
+            alreadyOpen.Activate();
+            return;
+        }
+        var window = new VerificationWindow(source, target, isDirectory, settings.EnableLongPaths);
+        verificationWindow = window;
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(verificationWindow, window)) verificationWindow = null;
+        };
+        window.Show(this);
+        verificationTask = window.Completion;
+    }
+
+    /// <summary>
+    /// Opens one non-modal scan window for the captured folder. A running scan is
+    /// restored rather than duplicated; a finished window is replaced. A previous
+    /// scan still cancelling is awaited so two scans never overlap.
+    /// </summary>
+    internal async Task ShowArchiveCheckAsync(string folder)
+    {
+        if (closing || string.IsNullOrWhiteSpace(folder)) return;
+        int version = ++archiveCheckRequestVersion;
+        if (archiveCheckWindow is { } existing)
+        {
+            if (existing.IsScanning)
+            {
+                if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+                existing.Activate();
+                existing.Focus();
+                return;
+            }
+            archiveCheckWindow = null;
+            existing.Close();
+        }
+        if (archiveCheckTask is { IsCompleted: false } previous)
+        {
+            try { await previous; }
+            catch (Exception) { }
+            if (closing || version != archiveCheckRequestVersion) return;
+        }
+        if (archiveCheckWindow is { IsScanning: true } alreadyOpen)
+        {
+            alreadyOpen.Activate();
+            return;
+        }
+        var window = new ArchiveCheckWindow(folder, settings.EnableLongPaths);
+        archiveCheckWindow = window;
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(archiveCheckWindow, window)) archiveCheckWindow = null;
+        };
+        window.Show(this);
+        archiveCheckTask = window.ScanCompletion;
+    }
+
+    /// <summary>
     /// App commands exist only when a split workspace has exactly one selected
     /// folder and the request is on that item, never for the background, files,
     /// multiple items or a single view. The target workspace and folder are
@@ -853,6 +1049,14 @@ public sealed partial class MainWindow : Window
 
     private async Task StartDragAsync(ExplorerDragRequest request)
     {
+        string[] draggedPaths = request.Paths.ToArray();
+        IReadOnlyList<FileEntry> selected = ActiveTab?.SelectedLiveEntries() ?? [];
+        IReadOnlyList<FileEntry> draggedEntries = selected.Where(entry =>
+            draggedPaths.Contains(entry.FullPath, StringComparer.OrdinalIgnoreCase)).ToArray();
+        string[] remaining = draggedPaths.Where(path =>
+            !draggedEntries.Any(entry => string.Equals(entry.FullPath, path, StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (!EnsureEntriesAvailable(draggedEntries, "끌어서 옮길") ||
+            !EnsurePathsAvailable(remaining, "끌어서 옮길")) return;
         try
         {
             IDataTransfer? transfer = await WindowsClipboard.BuildFileTransferAsync(this, request.Paths);
@@ -867,6 +1071,7 @@ public sealed partial class MainWindow : Window
     {
         IReadOnlyList<FileEntry> selected = tab.SelectedLiveEntries();
         if (selected.Count == 0) return;
+        if (!EnsureEntriesAvailable(selected, "열")) return;
         if (selected.Count == 1 && selected[0].IsDirectory) { await tab.NavigateAsync(selected[0].FullPath); return; }
         foreach (FileEntry entry in selected)
         {
@@ -880,6 +1085,7 @@ public sealed partial class MainWindow : Window
     {
         IReadOnlyList<FileEntry> selected = tab.SelectedLiveEntries();
         if (selected.Count != 1) return;
+        if (!EnsureEntriesAvailable(selected, "속성을 열")) return;
         try { await WindowsProperties.ShowAsync(selected[0].FullPath, Handle); }
         catch (Exception exception) when (exception is Win32Exception or COMException or
             InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
@@ -902,13 +1108,17 @@ public sealed partial class MainWindow : Window
     {
         if (ActiveTab is not { } tab) return Task.CompletedTask;
         // A snapshot taken where no watcher could be created is only as fresh as
-        // its completion, so a user refresh drops it instead of trusting it.
-        indexCache.InvalidatePointInTime(tab.CurrentPath);
+        // its completion. Mark it stale while keeping its search results; the
+        // user decides when to re-index.
+        indexCache.MarkPointInTimeStale(tab.CurrentPath);
         return tab.RefreshAsync();
     }
     private void CopySelection(bool cut)
     {
-        string[] paths = ActiveTab?.SelectedLiveEntries().Select(entry => entry.FullPath).ToArray() ?? [];
+        IReadOnlyList<FileEntry> selected = ActiveTab?.SelectedLiveEntries() ?? [];
+        string action = cut ? "잘라낼" : "복사할";
+        if (selected.Count > 0 && !EnsureEntriesAvailable(selected, action)) return;
+        string[] paths = selected.Select(entry => entry.FullPath).ToArray();
         CopyFilesToClipboard(paths, cut);
     }
 
@@ -927,15 +1137,30 @@ public sealed partial class MainWindow : Window
     private void CopyFilesToClipboard(IReadOnlyList<string> paths, bool cut)
     {
         if (paths.Count == 0) return;
+        if (!EnsurePathsAvailable(paths, cut ? "잘라낼" : "복사할")) return;
         try { WindowsClipboard.CopyFiles(paths, cut); }
         catch (ExternalException exception) { ShowError("클립보드에 복사할 수 없습니다.", exception); }
     }
 
     private void CopyPaths()
     {
-        string[] paths = ActiveTab?.SelectedLiveEntries().Select(entry => entry.FullPath).ToArray() ?? [];
-        if (paths.Length == 0 && ActiveTab?.CurrentPath is { } current) paths = [current];
-        if (paths.Length == 0) return;
+        IReadOnlyList<FileEntry> selected = ActiveTab?.SelectedLiveEntries() ?? [];
+        string[] paths;
+        if (selected.Count > 0)
+        {
+            if (!EnsureEntriesAvailable(selected, "경로를 복사할")) return;
+            paths = selected.Select(entry => entry.FullPath).ToArray();
+        }
+        else if (ActiveTab?.CurrentPath is { } current)
+        {
+            if (!Directory.Exists(current))
+            {
+                Dialogs.Warn(this, "NKExplorer", "현재 폴더를 찾을 수 없어 경로를 복사할 수 없습니다.");
+                return;
+            }
+            paths = [current];
+        }
+        else return;
         try { WindowsClipboard.SetText(string.Join(Environment.NewLine, paths)); }
         catch (ExternalException exception) { ShowError("경로를 복사할 수 없습니다.", exception); }
     }
@@ -947,14 +1172,162 @@ public sealed partial class MainWindow : Window
         {
             uint clipboardVersion = WindowsClipboard.SequenceNumber();
             if (!WindowsClipboard.TryReadFileDrop(out string[] paths, out bool move)) return;
-            if (await ShellFileOperations.CopyAsync(paths, destination, move, Handle))
+            if (!TryBeginTransfer()) return;
+            try
             {
-                if (move && clipboardVersion == WindowsClipboard.SequenceNumber()) WindowsClipboard.Clear();
+                var request = NewTransferRequest(paths, destination, move);
+                TransferResult result = await ExecuteTransferAsync(request);
+                if (result.IsSuccess && move && clipboardVersion == WindowsClipboard.SequenceNumber())
+                    WindowsClipboard.Clear();
                 if (!tab.IsDisposed) await tab.ReloadAsync();
             }
+            finally { transferCoordinator.End(); }
         }
         catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException)
-        { ShowError("붙여넣기를 완료할 수 없습니다.", exception); }
+        {
+            transferCoordinator.NoteNonSuccess();
+            ShowError("붙여넣기를 완료할 수 없습니다.", exception);
+        }
+    }
+
+    private bool TryBeginTransfer()
+    {
+        if (transferCoordinator.TryBegin()) return true;
+        Dialogs.Warn(this, "NKExplorer", "작업을 마치고 창을 닫는 중입니다. 새 파일 작업을 시작할 수 없습니다.");
+        return false;
+    }
+
+    private TransferRequest NewTransferRequest(IReadOnlyList<string> paths, string destination, bool move) =>
+        new(Guid.NewGuid(), paths, destination, move, transferJournalDirectory);
+
+    /// <summary>
+    /// Runs the independent worker and reports its classified result. A result
+    /// that leaves the outcome uncertain keeps its journal for the next launch.
+    /// </summary>
+    private async Task<TransferResult> ExecuteTransferAsync(TransferRequest request)
+    {
+        var sourceKinds = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (request.Move)
+        {
+            foreach (string path in request.Paths)
+                sourceKinds[path] = Directory.Exists(path);
+        }
+        TransferResult result;
+        try
+        {
+            result = await TransferWorker.ExecuteAsync(request);
+        }
+        catch (Exception exception)
+        {
+            result = TransferResult.Unknown(exception.Message);
+        }
+
+        // Changed snapshots stay searchable, but their index buttons turn red.
+        // Only paths the operation may actually have touched are marked.
+        if (result.MayHaveChangedFiles) RecordTransferEffects(request, sourceKinds);
+
+        if (result.IsSuccess)
+        {
+            TransferJournal.TryAcknowledge(request.Id, request.EffectiveJournalDirectory);
+            return result;
+        }
+
+        transferCoordinator.NoteNonSuccess();
+        bool acknowledged = false;
+        switch (result.Outcome)
+        {
+            case TransferOutcome.Cancelled:
+                acknowledged = await Dialogs.WarnAsync(this, "NKExplorer",
+                    "파일 복사 또는 이동 작업이 취소되었습니다.\n\n대상에 일부만 복사된 파일이 있을 수 있습니다. 원본과 대상을 확인하세요.");
+                break;
+            case TransferOutcome.Unknown:
+                _ = await Dialogs.WarnAsync(this, "NKExplorer",
+                    "파일 작업이 완료되었는지 확인할 수 없습니다.\n\n대상에 일부만 복사된 파일이 있을 수 있습니다. 원본과 대상을 확인하세요." +
+                    (string.IsNullOrWhiteSpace(result.Message) ? string.Empty : "\n\n" + result.Message));
+                break;
+            default:
+                acknowledged = await Dialogs.WarnAsync(this, "NKExplorer", "파일 작업을 완료할 수 없습니다." +
+                    (string.IsNullOrWhiteSpace(result.Message) ? string.Empty : "\n\n" + result.Message));
+                break;
+        }
+
+        // Only remove a failure or cancellation record after the user actually
+        // acknowledged the warning. Closing the warning with X leaves it for
+        // the next launch; an uncertain result always keeps its record.
+        if (acknowledged && (result.Outcome is TransferOutcome.Cancelled or TransferOutcome.Failed))
+            TransferJournal.TryAcknowledge(request.Id, request.EffectiveJournalDirectory);
+        return result;
+    }
+
+    private void RecordTransferEffects(TransferRequest request, IReadOnlyDictionary<string, bool> sourceKinds)
+    {
+        var changed = new List<string> { request.Destination };
+        if (request.Move)
+        {
+            changed.AddRange(request.Paths);
+            foreach ((string path, bool wasDirectory) in sourceKinds)
+            {
+                if (!File.Exists(path) && !Directory.Exists(path))
+                    indexCache.ExcludeIndexPath(path, wasDirectory);
+            }
+        }
+        indexCache.MarkPathsChanged(changed);
+    }
+
+    private Task<bool> ConfirmBusyCloseAsync() => Dialogs.ConfirmAsync(this, "NKExplorer",
+        "파일 복사 또는 이동 작업이 진행 중입니다. 작업이 끝나면 NKExplorer를 닫을까요?",
+        "완료 후 닫기", "계속 사용");
+
+    private void CloseAfterTransfers()
+    {
+        if (closing || allowClose) return;
+        allowClose = true;
+        Close();
+    }
+
+    private async Task HandleBusyCloseAsync()
+    {
+        CloseRequestResult decision = await transferCoordinator.RequestCloseAsync();
+        if (decision != CloseRequestResult.CloseNow || closing || allowClose) return;
+        allowClose = true;
+        Close();
+    }
+
+    private static bool PathMatchesEntry(FileEntry entry) =>
+        entry.IsDirectory ? Directory.Exists(entry.FullPath) : File.Exists(entry.FullPath);
+
+    private void WarnEntryUnavailable(FileEntry entry, string action) =>
+        Dialogs.Warn(this, "NKExplorer",
+            $"선택한 항목을 찾을 수 없거나 파일/폴더 유형이 바뀌어 {action} 수 없습니다.\n\n{entry.FullPath}\n\n검색 결과를 다시 확인하세요.");
+
+    /// <summary>Checks only the selected paths immediately before an action, never whole search results.</summary>
+    private bool EnsureEntriesAvailable(IReadOnlyList<FileEntry> entries, string action)
+    {
+        foreach (FileEntry entry in entries)
+        {
+            if (PathMatchesEntry(entry)) continue;
+            WarnEntryUnavailable(entry, action);
+            return false;
+        }
+        return true;
+    }
+
+    private bool EnsurePathsAvailable(IReadOnlyList<string> paths, string action)
+    {
+        foreach (string path in paths)
+        {
+            if (File.Exists(path) || Directory.Exists(path)) continue;
+            Dialogs.Warn(this, "NKExplorer",
+                $"선택한 항목을 찾을 수 없어 {action} 수 없습니다.\n\n{path}\n\n검색 결과를 다시 확인하세요.");
+            return false;
+        }
+        return true;
+    }
+
+    private void RememberRemovedPath(FileEntry entry)
+    {
+        indexCache.ExcludeIndexPath(entry.FullPath, entry.IsDirectory);
+        indexCache.MarkPathsChanged([entry.FullPath]);
     }
 
     private async Task DeleteAsync()
@@ -962,17 +1335,24 @@ public sealed partial class MainWindow : Window
         ExplorerTab? tab = ActiveTab;
         FileEntry[] selected = tab?.SelectedLiveEntries().ToArray() ?? [];
         if (selected.Length == 0 || tab is null) return;
+        if (!EnsureEntriesAvailable(selected, "삭제할")) return;
         int location = tab.LocationVersion;
         int cacheVersion = tab.DeletionCacheVersion;
         if (!await Dialogs.ConfirmAsync(this, "삭제", $"선택한 {selected.Length:N0}개 항목을 삭제하시겠습니까?")) return;
         if (tab.IsDisposed || tab.LocationVersion != location ||
             !tab.SelectedLiveEntries().Select(entry => entry.FullPath)
                 .SequenceEqual(selected.Select(entry => entry.FullPath), StringComparer.OrdinalIgnoreCase)) return;
+        if (!EnsureEntriesAvailable(selected, "삭제할")) return;
 
         foreach (FileEntry entry in selected)
         {
             try
             {
+                if (!PathMatchesEntry(entry))
+                {
+                    WarnEntryUnavailable(entry, "삭제할");
+                    continue;
+                }
                 RecycleFileOperations.DeleteResult result = await RecycleFileOperations.RecycleAsync(entry.FullPath, Handle);
                 if (result.NeedsConfirmation)
                 {
@@ -980,11 +1360,16 @@ public sealed partial class MainWindow : Window
                         $"{entry.Name} 을 휴지통에 넣을 수 없습니다. 삭제하면 되돌릴 수 없습니다. 정말로 삭제하시겠습니까? 정말로 삭제하려면 '확인'을 누르세요.",
                         "확인", "취소");
                     if (!confirmed) continue;
-                    if (await RecycleFileOperations.DeletePermanentlyAsync(entry.FullPath, Handle) &&
-                        !tab.IsDisposed && tab.LocationVersion == location) await tab.ReloadAsync();
+                    if (await RecycleFileOperations.DeletePermanentlyAsync(entry.FullPath, Handle))
+                    {
+                        RememberRemovedPath(entry);
+                        if (!tab.IsDisposed && tab.LocationVersion == location) await tab.ReloadAsync();
+                    }
                 }
-                else if (result.Deleted && !tab.IsDisposed && tab.LocationVersion == location)
+                else if (result.Deleted)
                 {
+                    RememberRemovedPath(entry);
+                    if (tab.IsDisposed || tab.LocationVersion != location) continue;
                     if (result.RecycledItem is not null && tab.DeletionCacheVersion == cacheVersion)
                         await tab.RememberDeletedAsync(entry, result.RecycledItem);
                     else await tab.ReloadAsync();
@@ -1001,10 +1386,16 @@ public sealed partial class MainWindow : Window
         IReadOnlyList<FileEntry>? selected = tab?.SelectedLiveEntries();
         if (selected?.Count != 1) return;
         FileEntry entry = selected[0];
+        if (!EnsureEntriesAvailable(selected, "이름을 바꿀")) return;
         int location = tab!.LocationVersion;
         string? name = await Dialogs.PromptRenameAsync(this, entry.Name, entry.IsDirectory);
         if (tab is not { IsDisposed: false } || tab.LocationVersion != location ||
             !tab.SelectedLiveEntries().Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))) return;
+        if (!PathMatchesEntry(entry))
+        {
+            WarnEntryUnavailable(entry, "이름을 바꿀");
+            return;
+        }
         if (name is null || name == entry.Name) return;
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -1013,11 +1404,16 @@ public sealed partial class MainWindow : Window
         }
         try
         {
-            if (await ShellFileOperations.RenameAsync(entry.FullPath, name, Handle) && tab is { IsDisposed: false } && tab.LocationVersion == location)
+            if (await ShellFileOperations.RenameAsync(entry.FullPath, name, Handle))
             {
                 string newPath = Path.Combine(Path.GetDirectoryName(entry.FullPath)!, name);
-                if (File.Exists(newPath) || Directory.Exists(newPath)) tab.RememberRename(entry.FullPath, newPath);
-                await tab.ReloadAsync();
+                indexCache.ExcludeIndexPath(entry.FullPath, entry.IsDirectory);
+                indexCache.MarkPathsChanged([entry.FullPath, newPath]);
+                if (tab is { IsDisposed: false } && tab.LocationVersion == location)
+                {
+                    if (File.Exists(newPath) || Directory.Exists(newPath)) tab.RememberRename(entry.FullPath, newPath);
+                    await tab.ReloadAsync();
+                }
             }
         }
         catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException)
@@ -1032,9 +1428,13 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                if (await RecycleFileOperations.RestoreAsync(token, entry.FullPath, Handle) &&
-                    !tab.IsDisposed && tab.LocationVersion == location && tab.DeletionCacheVersion == cacheVersion)
-                    await tab.ForgetDeletedAsync(entry.FullPath);
+                if (await RecycleFileOperations.RestoreAsync(token, entry.FullPath, Handle))
+                {
+                    indexCache.UnexcludeIndexPath(entry.FullPath, Directory.Exists(entry.FullPath));
+                    indexCache.MarkPathsChanged([entry.FullPath]);
+                    if (!tab.IsDisposed && tab.LocationVersion == location && tab.DeletionCacheVersion == cacheVersion)
+                        await tab.ForgetDeletedAsync(entry.FullPath);
+                }
             }
             catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             { ShowError("삭제를 취소할 수 없습니다.", exception); }
@@ -1048,14 +1448,24 @@ public sealed partial class MainWindow : Window
         {
             try
             {
+                if (!PathMatchesEntry(entry))
+                {
+                    WarnEntryUnavailable(entry, "이름 바꾸기를 취소할");
+                    continue;
+                }
                 if (!string.Equals(entry.FullPath, previousPath, StringComparison.OrdinalIgnoreCase) &&
                     (File.Exists(previousPath) || Directory.Exists(previousPath)))
                     throw new IOException("이전 이름과 같은 항목이 이미 있습니다.");
-                if (await ShellFileOperations.RenameAsync(entry.FullPath, Path.GetFileName(previousPath), Handle) &&
-                    !tab.IsDisposed && tab.LocationVersion == location)
+                if (await ShellFileOperations.RenameAsync(entry.FullPath, Path.GetFileName(previousPath), Handle))
                 {
-                    tab.ForgetRename(entry.FullPath);
-                    await tab.ReloadAsync();
+                    indexCache.ExcludeIndexPath(entry.FullPath, entry.IsDirectory);
+                    indexCache.UnexcludeIndexPath(previousPath, entry.IsDirectory);
+                    indexCache.MarkPathsChanged([entry.FullPath, previousPath]);
+                    if (!tab.IsDisposed && tab.LocationVersion == location)
+                    {
+                        tab.ForgetRename(entry.FullPath);
+                        await tab.ReloadAsync();
+                    }
                 }
             }
             catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -1068,18 +1478,19 @@ public sealed partial class MainWindow : Window
         if (ActiveTab is not { CurrentPath: { } parent } tab) return;
         try
         {
-            await Task.Run(() =>
+            string createdPath = await Task.Run(() =>
             {
                 for (int number = 1; ; number++)
                 {
                     string name = number == 1 ? "새 폴더" : $"새 폴더 ({number})";
                     string path = Path.Combine(parent, name);
                     string nativePath = PathPolicy.IsLongPath(path) ? PathPolicy.ToExtendedPath(path) : path;
-                    if (CreateDirectory(nativePath, IntPtr.Zero)) return;
+                    if (CreateDirectory(nativePath, IntPtr.Zero)) return path;
                     int error = Marshal.GetLastWin32Error();
                     if (error != 183) throw new System.ComponentModel.Win32Exception(error);
                 }
             });
+            indexCache.MarkPathsChanged([createdPath]);
             if (!tab.IsDisposed) await tab.ReloadAsync();
         }
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException or ArgumentException)
@@ -1340,8 +1751,9 @@ public sealed partial class MainWindow : Window
         indexCache.Toggle(path, tab);
         UpdateControls();
     }
-    private void OnAbout(object? sender, RoutedEventArgs e) =>
-        Dialogs.Info(this, "NKExplorer 정보", "NKExplorer\nNyanKatSoft\n\n빠르고 유니코드를 지원하는 Windows 파일 관리자");
+    private async void OnAbout(object? sender, RoutedEventArgs e) =>
+        await Dialogs.ShowAboutAsync(this, "NKExplorer 정보",
+            "NKExplorer\nNyanKatSoft\n\n빠르고 유니코드를 지원하는 Windows 파일 관리자");
 
     private void RestoreWindowPlacement()
     {
@@ -1381,6 +1793,15 @@ public sealed partial class MainWindow : Window
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
         if (closing) return;
+        if (!allowClose && (transferCoordinator.IsBusy || transferCoordinator.IsConfirmingClose))
+        {
+            // Cancel synchronously so the window stays open while the answer is
+            // pending. The coordinator serializes duplicate requests and decides
+            // whether a finished job lets the real close continue.
+            e.Cancel = true;
+            _ = HandleBusyCloseAsync();
+            return;
+        }
         if (WindowState == WindowState.Normal) CaptureNormalBounds();
         settings.LastLocation = ActiveTab?.CurrentPath ?? settings.LastLocation;
 
@@ -1442,6 +1863,18 @@ public sealed partial class MainWindow : Window
     private void Cleanup()
     {
         closing = true;
+        if (archiveCheckWindow is { } archiveWindow)
+        {
+            archiveWindow.CancelScan();
+            archiveWindow.Close();
+            archiveCheckWindow = null;
+        }
+        if (verificationWindow is { } verifyWindow)
+        {
+            verifyWindow.CancelCheck();
+            verifyWindow.Close();
+            verificationWindow = null;
+        }
         CancelContextMenu();
         filterTimer.Stop();
         filterTargetTab = null;
@@ -1464,12 +1897,11 @@ public sealed partial class MainWindow : Window
     internal async Task HandlePathsDroppedAsync(ExplorerTab source, ExplorerDropRequest request)
     {
         MoveUndoHistory.PendingMove? pending = null;
+        if (!TryBeginTransfer()) return;
         try
         {
             if (request.Move) pending = MoveUndoHistory.Capture(request.Paths, request.Target);
-            bool completed = await ShellFileOperations.CopyAsync(request.Paths, request.Target, request.Move, Handle);
-            if (!completed && !source.IsDisposed && source.CurrentPath is { } sourcePath)
-                indexCache.InvalidatePointInTime(sourcePath);
+            await ExecuteTransferAsync(NewTransferRequest(request.Paths, request.Target, request.Move));
             foreach (ExplorerTab pane in AllPanes.ToArray())
             {
                 if (pane.IsDisposed || pane.CurrentPath is not { } current) continue;
@@ -1477,53 +1909,74 @@ public sealed partial class MainWindow : Window
                 bool showsSource = ReferenceEquals(pane, source) || request.Paths.Any(path =>
                     string.Equals(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path)), current, StringComparison.OrdinalIgnoreCase));
                 if (!showsTarget && !showsSource) continue;
-                indexCache.InvalidatePointInTime(current);
                 await pane.ReloadAsync();
             }
         }
         catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException)
-        { ShowError("파일 작업을 완료할 수 없습니다.", exception); }
-        finally { moveUndoHistory.Complete(pending); }
+        {
+            transferCoordinator.NoteNonSuccess();
+            ShowError("파일 작업을 완료할 수 없습니다.", exception);
+        }
+        finally
+        {
+            // Keep the registration until the move history and pane refresh are done;
+            // only then may a scheduled close run from End().
+            moveUndoHistory.Complete(pending);
+            transferCoordinator.End();
+        }
     }
 
     /// <summary>Undo the most recent reversible drag into each selected destination folder.</summary>
     internal async Task UndoMovesAsync(IReadOnlyList<string> folders)
     {
+        if (!folders.Any(moveUndoHistory.CanUndo)) return;
+        // The entire undo batch is one close-guarded UI job, so closing cannot
+        // slip in between individual items of one batch.
+        if (!TryBeginTransfer()) return;
         var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string folder in folders)
+        try
         {
-            MoveUndoHistory.Batch? batch = moveUndoHistory.Begin(folder);
-            if (batch is null) continue;
-            affected.Add(folder);
-            if (PathPolicy.Parent(folder) is { } folderParent) affected.Add(folderParent);
-            try
+            foreach (string folder in folders)
             {
-                foreach (MoveUndoHistory.Item item in batch.Items.ToArray())
+                MoveUndoHistory.Batch? batch = moveUndoHistory.Begin(folder);
+                if (batch is null) continue;
+                affected.Add(folder);
+                if (PathPolicy.Parent(folder) is { } folderParent) affected.Add(folderParent);
+                try
                 {
-                    if (!MoveUndoHistory.IsSafe(item))
-                        throw new IOException("이동한 항목이 변경되었거나 원래 위치에 같은 이름의 항목이 있습니다.");
-                    string parent = PathPolicy.Parent(item.OriginalPath)!;
-                    affected.Add(parent);
-                    if (!await ShellFileOperations.CopyAsync([item.DestinationPath], parent, true, Handle)) break;
-                    if ((File.Exists(item.DestinationPath) || Directory.Exists(item.DestinationPath)) ||
-                        (!File.Exists(item.OriginalPath) && !Directory.Exists(item.OriginalPath)))
-                        throw new IOException("항목을 원래 위치로 되돌렸는지 확인할 수 없습니다.");
-                    moveUndoHistory.CompleteItem(batch, item);
+                    foreach (MoveUndoHistory.Item item in batch.Items.ToArray())
+                    {
+                        if (!MoveUndoHistory.IsSafe(item))
+                            throw new IOException("이동한 항목이 변경되었거나 원래 위치에 같은 이름의 항목이 있습니다.");
+                        string parent = PathPolicy.Parent(item.OriginalPath)!;
+                        affected.Add(parent);
+                        TransferResult result = await ExecuteTransferAsync(
+                            NewTransferRequest([item.DestinationPath], parent, true));
+                        if (!result.IsSuccess) break;
+                        if ((File.Exists(item.DestinationPath) || Directory.Exists(item.DestinationPath)) ||
+                            (!File.Exists(item.OriginalPath) && !Directory.Exists(item.OriginalPath)))
+                            throw new IOException("항목을 원래 위치로 되돌렸는지 확인할 수 없습니다.");
+                        indexCache.UnexcludeIndexPath(item.OriginalPath, Directory.Exists(item.OriginalPath));
+                        moveUndoHistory.CompleteItem(batch, item);
+                    }
                 }
+                catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
+                    or ArgumentException or NotSupportedException)
+                {
+                    transferCoordinator.NoteNonSuccess();
+                    ShowError("이동을 취소할 수 없습니다.", exception);
+                }
+                finally { moveUndoHistory.End(batch); }
             }
-            catch (Exception exception) when (exception is ExternalException or IOException or UnauthorizedAccessException
-                or ArgumentException or NotSupportedException)
-            { ShowError("이동을 취소할 수 없습니다.", exception); }
-            finally { moveUndoHistory.End(batch); }
-        }
 
-        foreach (ExplorerTab pane in AllPanes.ToArray())
-        {
-            if (pane.IsDisposed || pane.CurrentPath is not { } current || !affected.Contains(current)) continue;
-            indexCache.InvalidatePointInTime(current);
-            await pane.ReloadAsync();
+            foreach (ExplorerTab pane in AllPanes.ToArray())
+            {
+                if (pane.IsDisposed || pane.CurrentPath is not { } current || !affected.Contains(current)) continue;
+                await pane.ReloadAsync();
+            }
         }
+        finally { transferCoordinator.End(); }
     }
 
     private void ShowError(string message, Exception exception) =>

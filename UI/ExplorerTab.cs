@@ -62,7 +62,11 @@ internal sealed class ExplorerTab : IDisposable
         showHidden = showHiddenFiles;
         cache = new PreviewImageCache(renderScale, sharedStore);
         Preview = new ExplorerView { Cache = cache };
-        if (indexCache is not null) indexCache.SnapshotsChanged += OnIndexSnapshotsChanged;
+        if (indexCache is not null)
+        {
+            indexCache.SnapshotsChanged += OnIndexSnapshotsChanged;
+            indexCache.ExclusionsChanged += OnIndexExclusionsChanged;
+        }
         if (moveUndoHistory is not null) moveUndoHistory.Changed += OnMoveUndoChanged;
         Preview.SelectionChanged += (_, _) => StateChanged?.Invoke(this);
         Preview.ActivateRequested += (_, _) => ActivateSelection?.Invoke(this);
@@ -176,6 +180,7 @@ internal sealed class ExplorerTab : IDisposable
     internal async Task RememberDeletedAsync(FileEntry entry, RecycleFileOperations.Token? token)
     {
         if (File.Exists(entry.FullPath) || Directory.Exists(entry.FullPath)) return;
+        indexCache?.ExcludeIndexPath(entry.FullPath, entry.IsDirectory);
         deletedEntries[entry.FullPath] = new DeletedEntry(entry, token);
         if (string.Equals(Path.GetDirectoryName(entry.FullPath), CurrentPath, StringComparison.OrdinalIgnoreCase) &&
             !allEntries.Any(item => string.Equals(item.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)))
@@ -187,6 +192,7 @@ internal sealed class ExplorerTab : IDisposable
     internal async Task ForgetDeletedAsync(string path)
     {
         deletedEntries.Remove(path);
+        indexCache?.UnexcludeIndexPath(path, Directory.Exists(path));
         await ReloadAsync();
     }
 
@@ -440,6 +446,8 @@ internal sealed class ExplorerTab : IDisposable
         List<FileEntry> source = allEntries;
         string? currentPath = CurrentPath;
         string filter = Filter.Trim();
+        if (filter.Length > 0 && currentPath is not null && indexCache is not null)
+            _ = indexCache.FindForUse(currentPath);
         bool hidden = showHidden;
         int column = sortColumn;
         bool sortDescending = descending;
@@ -457,7 +465,9 @@ internal sealed class ExplorerTab : IDisposable
 
             if (recursiveSearch)
             {
-                List<FileEntry> matches = await Task.Run(() => indexSnapshot!.Search(currentPath!, filter, hidden, token), token);
+                IReadOnlyList<IndexExclusion> exclusions = lookup.CurrentExclusions;
+                List<FileEntry> matches = await Task.Run(() =>
+                    SearchIndex(indexSnapshot!, currentPath!, filter, hidden, exclusions, token), token);
                 if (IsStale(version, source, currentPath, token)) return;
                 foreach (DeletedEntry deleted in deletedEntries.Values)
                 {
@@ -651,6 +661,30 @@ internal sealed class ExplorerTab : IDisposable
         _ = ApplyViewAsync();
     });
 
+    /// <summary>A changed exclusion set only re-filters views currently searching through an index.</summary>
+    private void OnIndexExclusionsChanged() => post(() =>
+    {
+        if (closing || IsDisposed || CurrentPath is null) return;
+        if (Filter.Trim().Length == 0) return;
+        if (indexCache?.FindFor(CurrentPath) is not { } snapshot || !snapshot.IsIndexedFolder(CurrentPath)) return;
+        _ = ApplyViewAsync();
+    });
+
+    private static List<FileEntry> SearchIndex(DirectoryIndexSnapshot snapshot, string scope, string filter,
+        bool showHidden, IReadOnlyList<IndexExclusion> exclusions, CancellationToken token)
+    {
+        List<FileEntry> matches = snapshot.Search(scope, filter, showHidden, token);
+        if (exclusions.Count == 0) return matches;
+        var filtered = new List<FileEntry>(matches.Count);
+        int examined = 0;
+        foreach (FileEntry entry in matches)
+        {
+            if ((++examined & 255) == 0) token.ThrowIfCancellationRequested();
+            if (!DirectoryIndexCache.IsExcluded(entry.FullPath, exclusions)) filtered.Add(entry);
+        }
+        return filtered;
+    }
+
     /// <summary>Marks the covering index as recently used when the tab commits a location.</summary>
     private void TouchIndex(string path)
     {
@@ -710,7 +744,11 @@ internal sealed class ExplorerTab : IDisposable
         watcherVersion++;
         watcher?.Dispose();
         refreshTimer.Stop();
-        if (indexCache is not null) indexCache.SnapshotsChanged -= OnIndexSnapshotsChanged;
+        if (indexCache is not null)
+        {
+            indexCache.SnapshotsChanged -= OnIndexSnapshotsChanged;
+            indexCache.ExclusionsChanged -= OnIndexExclusionsChanged;
+        }
         if (moveUndoHistory is not null) moveUndoHistory.Changed -= OnMoveUndoChanged;
         cache.Dispose();
         loadCancellation?.Cancel();

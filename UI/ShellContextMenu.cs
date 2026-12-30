@@ -209,23 +209,41 @@ internal static class ShellContextMenu
         return GetCursorPos(out var point) ? new DrawingPoint(point.X, point.Y) : new DrawingPoint(0, 0);
     }
 
-    /// <summary>Adds the app-owned commands (and a separator) below any existing content is cleared by the caller.</summary>
-    internal static void AddAppCommands(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands)
+    /// <summary>Adds the app-owned commands and, at the root, one trailing separator.</summary>
+    internal static void AddAppCommands(ItemCollection target, IReadOnlyList<ShellContextAppCommand>? commands,
+        bool trailingSeparator = true)
     {
         if (commands is not { Count: > 0 }) return;
+        bool added = false;
         foreach (ShellContextAppCommand command in commands)
         {
             if (!command.Visible) continue;
+            if (command.Children is { Count: > 0 })
+            {
+                ShellContextAppCommand[] visibleChildren = command.Children.Where(child => child.Visible).ToArray();
+                if (visibleChildren.Length == 0) continue;
+                var submenu = new MenuItem
+                {
+                    Header = command.Header,
+                    IsEnabled = command.IsEnabled,
+                    Tag = command.Tag ?? ContextMenuFavorites.IdForLabel(command.Header)
+                };
+                AddAppCommands(submenu.Items, visibleChildren, trailingSeparator: false);
+                target.Add(submenu);
+                added = true;
+                continue;
+            }
             Action invoke = command.Invoke;
             var item = new MenuItem
             {
                 Header = command.Header, IsEnabled = command.IsEnabled,
-                Tag = ContextMenuFavorites.IdForLabel(command.Header)
+                Tag = command.Tag ?? ContextMenuFavorites.IdForLabel(command.Header)
             };
             item.Click += (_, _) => invoke();
             target.Add(item);
+            added = true;
         }
-        if (commands.Any(command => command.Visible)) target.Add(new Separator());
+        if (trailingSeparator && added) target.Add(new Separator());
     }
 
     /// <summary>Root items while the shell menu is loading; app commands stay at the top.</summary>
@@ -571,9 +589,14 @@ internal sealed class DispatcherSynchronizationContext : SynchronizationContext
 
 /// <summary>An app-owned command shown at the top of the shell context menu.</summary>
 internal sealed record ShellContextAppCommand(string Header, Action Invoke,
-    bool IsEnabled = true, string? ShellVerb = null, bool Visible = true)
+    bool IsEnabled = true, string? ShellVerb = null, bool Visible = true,
+    string? Tag = null, IReadOnlyList<ShellContextAppCommand>? Children = null)
 {
     /// <summary>Retains the command for shell routing while hiding it when unavailable.</summary>
     internal static ShellContextAppCommand WhenAvailable(string header, Action invoke, bool available, string? shellVerb = null) =>
         new(header, invoke, available, shellVerb, available);
+
+    /// <summary>Creates a submenu whose parent item only opens the child commands.</summary>
+    internal static ShellContextAppCommand Submenu(string header, IReadOnlyList<ShellContextAppCommand> children,
+        string? tag = null) => new(header, static () => { }, Tag: tag, Children: children);
 }

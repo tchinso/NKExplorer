@@ -9,17 +9,20 @@ internal enum DirectoryIndexOutcome
     Completed,
     Cancelled,
     Failed,
-    Changed,
-    Invalidated
+    Changed
 }
 
 internal sealed record DirectoryIndexResult(string Root, DirectoryIndexOutcome Outcome,
     int MissingCount, bool PointInTime, string? Message);
 
+/// <summary>A path the app itself confirmed gone, remembered only for one cached root generation.</summary>
+internal readonly record struct IndexExclusion(string FullPath, bool IsDirectory);
+
 /// <summary>
 /// Window-scoped index sessions. Only completed snapshots are published, at most
-/// three roots are kept (most recent first), and a watcher invalidates a
-/// published root as soon as anything below it changes.
+/// three roots are kept (most recent first). A watcher or file operation marks
+/// a published root stale while its snapshot stays searchable until the user
+/// successfully re-indexes that root.
 /// </summary>
 internal sealed class DirectoryIndexCache : IDisposable
 {
@@ -33,7 +36,6 @@ internal sealed class DirectoryIndexCache : IDisposable
     private readonly Func<string, IProgress<IndexProgress>?, CancellationToken, Task<DirectoryIndexSnapshot>> build;
     private IndexJob? job;
     private DirectoryIndexResult? lastResult;
-    private string? lastInvalidatedRoot;
     private int generation;
     private bool disposed;
 
@@ -49,6 +51,7 @@ internal sealed class DirectoryIndexCache : IDisposable
 
     internal event Action? SnapshotsChanged;
     internal event Action? StateChanged;
+    internal event Action? ExclusionsChanged;
 
     internal bool IsRunning
     {
@@ -68,11 +71,6 @@ internal sealed class DirectoryIndexCache : IDisposable
     internal DirectoryIndexResult? LastResult
     {
         get { lock (stateLock) return lastResult; }
-    }
-
-    internal string? LastInvalidatedRoot
-    {
-        get { lock (stateLock) return lastInvalidatedRoot; }
     }
 
     internal bool IsRunningForRoot(string? root)
@@ -105,8 +103,6 @@ internal sealed class DirectoryIndexCache : IDisposable
             }
             current = new IndexJob(normalized, owner);
             job = current;
-            lastInvalidatedRoot = string.Equals(lastInvalidatedRoot, normalized, StringComparison.OrdinalIgnoreCase)
-                ? null : lastInvalidatedRoot;
         }
 
         StartWatcher(current);
@@ -143,12 +139,7 @@ internal sealed class DirectoryIndexCache : IDisposable
         if (normalized is null) return null;
         lock (stateLock)
         {
-            IndexedRoot? best = null;
-            foreach (IndexedRoot root in roots)
-            {
-                if (!IsUnderOrEqual(normalized, root.Snapshot.Root)) continue;
-                if (best is null || root.Snapshot.Root.Length > best.Snapshot.Root.Length) best = root;
-            }
+            IndexedRoot? best = FindContainingRootLocked(normalized);
             if (best is null) return null;
             if (promote && !ReferenceEquals(roots[0], best))
             {
@@ -157,6 +148,18 @@ internal sealed class DirectoryIndexCache : IDisposable
             }
             return best.Snapshot;
         }
+    }
+
+    /// <summary>The deepest cached root containing the path. The caller holds stateLock.</summary>
+    private IndexedRoot? FindContainingRootLocked(string normalized)
+    {
+        IndexedRoot? best = null;
+        foreach (IndexedRoot root in roots)
+        {
+            if (!IsUnderOrEqual(normalized, root.Snapshot.Root)) continue;
+            if (best is null || root.Snapshot.Root.Length > best.Snapshot.Root.Length) best = root;
+        }
+        return best;
     }
 
     internal long? GetFolderSize(string? folderPath)
@@ -180,45 +183,39 @@ internal sealed class DirectoryIndexCache : IDisposable
     {
         string? normalized = NormalizeOrNull(directoryPath);
         if (normalized is null) return false;
-        lock (stateLock)
-        {
-            foreach (IndexedRoot root in roots)
-                if (root.PointInTime && IsUnderOrEqual(normalized, root.Snapshot.Root)) return true;
-        }
-        return false;
+        lock (stateLock) return FindContainingRootLocked(normalized)?.PointInTime == true;
     }
 
-    /// <summary>A point-in-time snapshot cannot notice changes, so a manual refresh drops it.</summary>
-    internal void InvalidatePointInTime(string? directoryPath)
-    {
-        string? normalized = NormalizeOrNull(directoryPath);
-        if (normalized is null) return;
-        IndexedRoot? target = null;
-        lock (stateLock)
-        {
-            foreach (IndexedRoot root in roots)
-            {
-                if (!root.PointInTime || !IsUnderOrEqual(normalized, root.Snapshot.Root)) continue;
-                if (target is null || root.Snapshot.Root.Length > target.Snapshot.Root.Length) target = root;
-            }
-            if (target is null) return;
-            roots.Remove(target);
-            lastInvalidatedRoot = target.Snapshot.Root;
-            lastResult = new DirectoryIndexResult(target.Snapshot.Root, DirectoryIndexOutcome.Invalidated,
-                0, true, null);
-        }
-        target.DisposeWatcher();
-        SnapshotsChanged?.Invoke();
-        StateChanged?.Invoke();
-    }
-
-    /// <summary>True when a completed index was dropped by a change below this path.</summary>
-    internal bool WasInvalidatedUnder(string? directoryPath)
+    /// <summary>True when the deepest cached root containing this path is marked stale.</summary>
+    internal bool IsStaleFor(string? directoryPath)
     {
         string? normalized = NormalizeOrNull(directoryPath);
         if (normalized is null) return false;
+        lock (stateLock) return FindContainingRootLocked(normalized)?.IsStale == true;
+    }
+
+    /// <summary>
+    /// A point-in-time snapshot cannot notice changes itself, so a manual refresh
+    /// marks the deepest containing such root stale while keeping it searchable.
+    /// </summary>
+    internal void MarkPointInTimeStale(string? directoryPath)
+    {
+        string? normalized = NormalizeOrNull(directoryPath);
+        if (normalized is null) return;
+        bool changed = false;
         lock (stateLock)
-            return lastInvalidatedRoot is { } invalidated && IsUnderOrEqual(normalized, invalidated);
+        {
+            if (disposed) return;
+            IndexedRoot? target = FindContainingRootLocked(normalized);
+            if (target is null || !target.PointInTime) return;
+            if (!target.IsStale)
+            {
+                target.IsStale = true;
+                target.StalePosted = true;
+                changed = true;
+            }
+        }
+        if (changed) StateChanged?.Invoke();
     }
 
     private void StartWatcher(IndexJob current)
@@ -257,19 +254,22 @@ internal sealed class DirectoryIndexCache : IDisposable
 
     private void OnWatcherSignal(IndexJob current)
     {
-        IndexedRoot? published;
+        IndexedRoot target;
         lock (stateLock)
         {
             if (disposed) return;
-            if (current.Published is { } entry)
-                published = entry;
-            else
+            if (current.Published is not { } published)
             {
-                if (ReferenceEquals(job, current)) current.Changed = true;
+                if (ReferenceEquals(job, current) && !current.Finished) current.Changed = true;
                 return;
             }
+            // Post at most one stale transition per published root/generation.
+            // The snapshot stays in the cache and watchers remain attached.
+            if (!roots.Contains(published) || published.StalePosted) return;
+            published.StalePosted = true;
+            target = published;
         }
-        post(() => Invalidate(published, published.Generation));
+        post(() => MarkStale(target, target.Generation));
     }
 
     private async Task RunAsync(IndexJob current)
@@ -314,6 +314,7 @@ internal sealed class DirectoryIndexCache : IDisposable
             changedDuringBuild = current.Changed;
             current.Finished = true;
             job = null;
+            if (changedDuringBuild) MarkExistingRootStaleLocked(current.Root);
             if (outcome == DirectoryIndexOutcome.Completed && changedDuringBuild)
                 outcome = DirectoryIndexOutcome.Changed;
             lastResult = new DirectoryIndexResult(current.Root, outcome, missingCount,
@@ -334,6 +335,7 @@ internal sealed class DirectoryIndexCache : IDisposable
         {
             if (!ReferenceEquals(job, current)) { current.DisposeResources(); return; }
             changed = current.Changed;
+            if (changed) MarkExistingRootStaleLocked(current.Root);
             if (current.Cancellation.IsCancellationRequested)
             {
                 // Cancellation can arrive while this commit is already queued.
@@ -369,8 +371,6 @@ internal sealed class DirectoryIndexCache : IDisposable
                     evicted = roots[^1];
                     roots.RemoveAt(roots.Count - 1);
                 }
-                lastInvalidatedRoot = string.Equals(lastInvalidatedRoot, snapshot.Root, StringComparison.OrdinalIgnoreCase)
-                    ? null : lastInvalidatedRoot;
                 lastResult = new DirectoryIndexResult(snapshot.Root, DirectoryIndexOutcome.Completed,
                     snapshot.InaccessibleDirectoryCount, entry.PointInTime, null);
             }
@@ -388,23 +388,129 @@ internal sealed class DirectoryIndexCache : IDisposable
         StateChanged?.Invoke();
     }
 
-    private void Invalidate(IndexedRoot entry, int entryGeneration)
+    /// <summary>Marks a root stale without dropping its snapshot or search results.</summary>
+    private void MarkStale(IndexedRoot entry, int entryGeneration)
     {
         if (disposed) return;
-        IndexedRoot? removed = null;
+        bool changed = false;
         lock (stateLock)
         {
-            int index = roots.IndexOf(entry);
-            if (index < 0 || entry.Generation != entryGeneration) return;
-            roots.RemoveAt(index);
-            removed = entry;
-            lastInvalidatedRoot = entry.Snapshot.Root;
-            lastResult = new DirectoryIndexResult(entry.Snapshot.Root, DirectoryIndexOutcome.Invalidated,
-                0, entry.PointInTime, null);
+            if (!roots.Contains(entry) || entry.Generation != entryGeneration) return;
+            if (!entry.IsStale)
+            {
+                entry.IsStale = true;
+                changed = true;
+            }
         }
-        removed.DisposeWatcher();
-        SnapshotsChanged?.Invoke();
-        StateChanged?.Invoke();
+        if (changed) StateChanged?.Invoke();
+    }
+
+    /// <summary>Marks the previous snapshot for this root stale; the caller holds stateLock.</summary>
+    private void MarkExistingRootStaleLocked(string root)
+    {
+        foreach (IndexedRoot existing in roots)
+        {
+            if (!string.Equals(existing.Snapshot.Root, root, StringComparison.OrdinalIgnoreCase)) continue;
+            existing.IsStale = true;
+            existing.StalePosted = true;
+        }
+    }
+
+    /// <summary>
+    /// Marks every cached root containing a path the app actually changed, and
+    /// flags a running build below that path. No snapshot is dropped and no
+    /// search is re-run; unrelated sibling roots stay fresh.
+    /// </summary>
+    internal void MarkPathsChanged(IEnumerable<string> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        var normalizedPaths = new List<string>();
+        foreach (string path in paths)
+        {
+            string? normalized = NormalizeOrNull(path);
+            if (normalized is not null) normalizedPaths.Add(normalized);
+        }
+        if (normalizedPaths.Count == 0) return;
+
+        bool stateChanged = false;
+        lock (stateLock)
+        {
+            if (disposed) return;
+            foreach (string path in normalizedPaths)
+            {
+                foreach (IndexedRoot root in roots)
+                {
+                    if (!IsUnderOrEqual(path, root.Snapshot.Root) || root.IsStale) continue;
+                    root.IsStale = true;
+                    root.StalePosted = true;
+                    stateChanged = true;
+                }
+                if (job is { Finished: false } running && IsUnderOrEqual(path, running.Root))
+                    running.Changed = true;
+            }
+        }
+        if (stateChanged) StateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Remembers a path the app confirmed vanished for every cached root generation
+    /// containing it. Folder exclusions also hide descendants in stale search results.
+    /// </summary>
+    internal bool ExcludeIndexPath(string path, bool isDirectory)
+    {
+        string? normalized = NormalizeOrNull(path);
+        if (normalized is null) return false;
+        bool changed = false;
+        lock (stateLock)
+        {
+            if (disposed) return false;
+            foreach (IndexedRoot root in roots)
+            {
+                if (!IsUnderOrEqual(normalized, root.Snapshot.Root)) continue;
+                if (root.Exclusions.TryGetValue(normalized, out IndexExclusion existing) &&
+                    existing.IsDirectory == isDirectory) continue;
+                root.Exclusions[normalized] = new IndexExclusion(normalized, isDirectory);
+                changed = true;
+            }
+        }
+        if (changed) ExclusionsChanged?.Invoke();
+        return changed;
+    }
+
+    /// <summary>Removes an exclusion when an item returns. Folder restoration also clears descendants.</summary>
+    internal bool UnexcludeIndexPath(string path, bool includeDescendants = false)
+    {
+        string? normalized = NormalizeOrNull(path);
+        if (normalized is null) return false;
+        bool changed = false;
+        lock (stateLock)
+        {
+            if (disposed) return false;
+            foreach (IndexedRoot root in roots)
+            {
+                string[] keys = root.Exclusions.Keys.Where(existing =>
+                        string.Equals(existing, normalized, StringComparison.OrdinalIgnoreCase) ||
+                        (includeDescendants && IsUnderOrEqual(existing, normalized, strict: true)))
+                    .ToArray();
+                foreach (string key in keys)
+                {
+                    root.Exclusions.Remove(key);
+                    changed = true;
+                }
+            }
+        }
+        if (changed) ExclusionsChanged?.Invoke();
+        return changed;
+    }
+
+    internal static bool IsExcluded(string entryPath, IReadOnlyList<IndexExclusion> exclusions)
+    {
+        foreach (IndexExclusion exclusion in exclusions)
+        {
+            if (string.Equals(entryPath, exclusion.FullPath, StringComparison.OrdinalIgnoreCase)) return true;
+            if (exclusion.IsDirectory && IsUnderOrEqual(entryPath, exclusion.FullPath)) return true;
+        }
+        return false;
     }
 
     private void ReportProgress(IndexJob current, IndexProgress progress)
@@ -441,13 +547,19 @@ internal sealed class DirectoryIndexCache : IDisposable
         lock (stateLock)
         {
             var snapshots = new List<DirectoryIndexSnapshot>();
+            IndexExclusion[] currentExclusions = [];
+            DirectoryIndexSnapshot? current = null;
             foreach (IndexedRoot root in roots)
             {
                 DirectoryIndexSnapshot snapshot = root.Snapshot;
                 if (IsUnderOrEqual(snapshot.Root, normalized) || IsUnderOrEqual(normalized, snapshot.Root))
                     snapshots.Add(snapshot);
+                if (!IsUnderOrEqual(normalized, snapshot.Root)) continue;
+                if (current is not null && snapshot.Root.Length <= current.Root.Length) continue;
+                current = snapshot;
+                currentExclusions = root.Exclusions.Values.ToArray();
             }
-            return new FolderSizeLookup(normalized, snapshots);
+            return new FolderSizeLookup(normalized, snapshots, currentExclusions);
         }
     }
 
@@ -457,10 +569,12 @@ internal sealed class DirectoryIndexCache : IDisposable
         private readonly string? currentPath;
         private readonly DirectoryIndexSnapshot[] snapshots;
 
-        internal FolderSizeLookup(string? currentPath, IEnumerable<DirectoryIndexSnapshot> snapshots)
+        internal FolderSizeLookup(string? currentPath, IEnumerable<DirectoryIndexSnapshot> snapshots,
+            IReadOnlyList<IndexExclusion>? currentExclusions = null)
         {
             this.currentPath = currentPath;
             this.snapshots = snapshots.ToArray();
+            CurrentExclusions = currentExclusions ?? [];
             Current = null;
             if (currentPath is null) return;
             foreach (DirectoryIndexSnapshot snapshot in this.snapshots)
@@ -471,6 +585,8 @@ internal sealed class DirectoryIndexCache : IDisposable
         }
 
         internal DirectoryIndexSnapshot? Current { get; }
+        /// <summary>Immutable copy of the current root's exclusions, safe to use on a background thread.</summary>
+        internal IReadOnlyList<IndexExclusion> CurrentExclusions { get; }
         internal bool HasSnapshots => snapshots.Length > 0;
 
         internal long? GetTotalSize(string folderPath)
@@ -499,7 +615,12 @@ internal sealed class DirectoryIndexCache : IDisposable
 
     internal static bool IsUnderOrEqual(string path, string root)
     {
-        if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return true;
+        return IsUnderOrEqual(path, root, strict: false);
+    }
+
+    internal static bool IsUnderOrEqual(string path, string root, bool strict)
+    {
+        if (!strict && string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return true;
         string prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
         return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
@@ -567,6 +688,9 @@ internal sealed class DirectoryIndexCache : IDisposable
         internal FileSystemWatcher? Watcher { get; private set; } = watcher;
         internal int Generation { get; } = generation;
         internal bool PointInTime { get; } = pointInTime;
+        internal bool IsStale { get; set; }
+        internal bool StalePosted { get; set; }
+        internal Dictionary<string, IndexExclusion> Exclusions { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         internal void DisposeWatcher()
         {

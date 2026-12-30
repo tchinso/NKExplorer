@@ -59,6 +59,12 @@ internal static class FavoriteSettingsTests
                 "A built-in menu item exposed the remove action.");
             Click(dialog, "ContextRemoveButton");
             Check(IndexOf(commands, "이동 취소") >= 0, "A built-in menu item was removed.");
+            commands.SelectedIndex = IndexOf(commands, ContextMenuFavorites.VerifyLabel);
+            Check(commands.SelectedIndex >= 0 && !dialog.FindControl<Button>("ContextRemoveButton")!.IsEnabled,
+                "The verification built-in was missing from settings or exposed the remove action.");
+            Click(dialog, "ContextRemoveButton");
+            Check(IndexOf(commands, ContextMenuFavorites.VerifyLabel) >= 0,
+                "The verification built-in was removed from the configured menu order.");
             commands.SelectedIndex = IndexOf(commands, "붙여넣기");
             Click(dialog, "ContextUpButton");
 

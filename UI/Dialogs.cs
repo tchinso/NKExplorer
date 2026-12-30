@@ -3,6 +3,9 @@ using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
 using Avalonia.Layout;
 using Avalonia.Media;
+using System.Reflection;
+using System.Text;
+using NKExplorer.FileOperations;
 
 namespace NKExplorer.UI;
 
@@ -14,6 +17,28 @@ internal static class Dialogs
 
     public static void Warn(Window owner, string title, string message) =>
         ShowMessage(owner, title, message, warning: true, confirm: false);
+
+    /// <summary>
+    /// Warning with a single confirm button. Returns true only when the user
+    /// explicitly confirms; closing with X or Esc returns false so callers can
+    /// keep durable recovery records for the next launch.
+    /// </summary>
+    public static async Task<bool> WarnAsync(Window owner, string title, string message)
+    {
+        try
+        {
+            (Window dialog, Button ok, Button cancel) =
+                BuildMessage(owner, title, message, warning: true, confirm: false);
+            ok.Click += (_, _) => dialog.Close(true);
+            cancel.Click += (_, _) => dialog.Close(false);
+            return await dialog.ShowDialog<bool>(owner);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException
+            or InvalidCastException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Asks a yes/no question and waits for the answer; closing the dialog means no.</summary>
     public static async Task<bool> ConfirmAsync(Window owner, string title, string message,
@@ -163,5 +188,211 @@ internal static class Dialogs
     {
         int dot = value.LastIndexOf('.');
         return dot > 0 ? value[dot..] : string.Empty;
+    }
+
+    /// <summary>
+    /// Shows every unconfirmed transfer record in one scrollable window. Only the
+    /// explicit confirm button returns true; closing via X treats the records as
+    /// not yet acknowledged so they remain for the next launch.
+    /// </summary>
+    public static async Task<bool> ShowTransferRecoveryAsync(Window owner, IReadOnlyList<TransferRecoveryIssue> issues)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(issues);
+        if (issues.Count == 0) return false;
+
+        var dialog = new Window
+        {
+            Title = "파일 작업 확인",
+            Icon = owner.Icon,
+            Width = 720,
+            Height = 520,
+            MinWidth = 520,
+            MinHeight = 300,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = true,
+            ShowInTaskbar = false
+        };
+        var layout = new Grid
+        {
+            RowDefinitions = new RowDefinitions("Auto,*,Auto"),
+            Margin = new Thickness(22, 20, 22, 18)
+        };
+        var intro = new TextBlock
+        {
+            Text = "이전 파일 작업이 완료되었는지 확인할 수 없습니다.\n대상에 일부만 복사된 파일이 있을 수 있습니다. 원본과 대상을 확인하세요.",
+            TextWrapping = TextWrapping.Wrap,
+            FontWeight = FontWeight.SemiBold,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        layout.Children.Add(intro);
+
+        var items = new StackPanel { Spacing = 12, Margin = new Thickness(0, 0, 10, 0) };
+        foreach (TransferRecoveryIssue issue in issues)
+        {
+            var card = new StackPanel { Spacing = 3 };
+            if (issue.Record is not { } record)
+            {
+                card.Children.Add(new TextBlock
+                {
+                    Text = "손상된 파일 작업 기록: " + System.IO.Path.GetFileName(issue.JournalPath),
+                    FontWeight = FontWeight.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                card.Children.Add(new TextBlock
+                {
+                    Text = "기록 파일을 읽을 수 없습니다. 대상 폴더에 일부 파일이나 .nkexplorer-*.partial 임시 항목이 남았는지 직접 확인하세요.\n기록: " + issue.JournalPath,
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+            else
+            {
+                string kind = record.Move ? "이동" : "복사";
+                string started = record.StartedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+                card.Children.Add(new TextBlock
+                {
+                    Text = $"{kind} 작업 · 시작 시각 {started} · 작업 프로세스 PID {record.ProcessId}",
+                    FontWeight = FontWeight.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                card.Children.Add(new TextBlock
+                {
+                    Text = "원본:\n" + string.Join("\n", record.Sources),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                card.Children.Add(new TextBlock
+                {
+                    Text = "대상: " + record.Destination,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                if (record.Move)
+                {
+                    card.Children.Add(new TextBlock
+                    {
+                        Text = "이동은 원본이 이미 없을 수 있습니다. 대상을 확인하기 전에는 원본을 다시 만들지 마세요.",
+                        TextWrapping = TextWrapping.Wrap,
+                        Opacity = 0.8
+                    });
+                }
+                if (issue.PartialItems.Count > 0)
+                {
+                    card.Children.Add(new TextBlock
+                    {
+                        Text = "대상 폴더에서 발견된 임시 항목(이 작업의 결과인지 확인 필요):\n" +
+                            string.Join("\n", issue.PartialItems),
+                        TextWrapping = TextWrapping.Wrap
+                    });
+                }
+            }
+            items.Children.Add(card);
+            if (!ReferenceEquals(issue, issues[^1]))
+                items.Children.Add(new Border { Height = 1, Background = Brushes.Gray, Opacity = 0.35 });
+        }
+        var scroll = new ScrollViewer
+        {
+            Content = items,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+        };
+        Grid.SetRow(scroll, 1);
+        layout.Children.Add(scroll);
+
+        var ok = new Button { Content = "확인", MinWidth = 78, IsDefault = true };
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 14, 0, 0)
+        };
+        buttons.Children.Add(ok);
+        Grid.SetRow(buttons, 2);
+        layout.Children.Add(buttons);
+        dialog.Content = layout;
+        ok.Click += (_, _) => dialog.Close(true);
+        return await dialog.ShowDialog<bool>(owner);
+    }
+
+    /// <summary>Shows the standard About box with a button that opens the embedded third-party notices.</summary>
+    public static async Task ShowAboutAsync(Window owner, string title, string message)
+    {
+        (Window dialog, Button ok, Button _) = BuildMessage(owner, title, message, warning: false, confirm: false);
+        var notice = new Button { Content = "라이선스 고지", MinWidth = 96, Margin = new Thickness(0, 0, 8, 0) };
+        if (ok.Parent is StackPanel buttons) buttons.Children.Insert(0, notice);
+        notice.Click += (_, _) => _ = ShowTextAsync(dialog, "라이선스 고지", LoadThirdPartyNotices());
+        await dialog.ShowDialog(owner);
+    }
+
+    internal static string LoadThirdPartyNotices()
+    {
+        try
+        {
+            Assembly assembly = typeof(Dialogs).Assembly;
+            using Stream? stream = assembly.GetManifestResourceStream("NKExplorer.THIRD-PARTY-NOTICES.md")
+                ?? OpenNoticesFallback(assembly);
+            if (stream is null) return "라이선스 고지 문서를 찾을 수 없습니다.";
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
+        }
+        catch (Exception exception) when (exception is IOException or ArgumentException or InvalidOperationException)
+        {
+            return "라이선스 고지 문서를 읽을 수 없습니다: " + exception.Message;
+        }
+    }
+
+    private static Stream? OpenNoticesFallback(Assembly assembly)
+    {
+        string? name = assembly.GetManifestResourceNames().FirstOrDefault(resource =>
+            resource.EndsWith("THIRD-PARTY-NOTICES.md", StringComparison.OrdinalIgnoreCase));
+        return name is null ? null : assembly.GetManifestResourceStream(name);
+    }
+
+    private static async Task ShowTextAsync(Window owner, string title, string text)
+    {
+        var dialog = new Window
+        {
+            Title = title,
+            Icon = owner.Icon,
+            Width = 760,
+            Height = 560,
+            MinWidth = 520,
+            MinHeight = 360,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false
+        };
+        var layout = new Grid
+        {
+            RowDefinitions = new RowDefinitions("*,Auto"),
+            Margin = new Thickness(18, 16, 18, 14)
+        };
+        var viewer = new TextBox
+        {
+            Text = text,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            Padding = new Thickness(0)
+        };
+        var scroll = new ScrollViewer
+        {
+            Content = viewer,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+        };
+        layout.Children.Add(scroll);
+        var close = new Button
+        {
+            Content = "닫기",
+            MinWidth = 78,
+            IsDefault = true,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        close.Click += (_, _) => dialog.Close();
+        Grid.SetRow(close, 1);
+        layout.Children.Add(close);
+        dialog.Content = layout;
+        await dialog.ShowDialog(owner);
     }
 }

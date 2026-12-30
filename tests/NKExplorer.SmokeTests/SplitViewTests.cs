@@ -212,7 +212,7 @@ internal static class SplitViewTests
         var windows = new List<MainWindow>();
         try
         {
-            MainWindow window = new(null, store);
+            MainWindow window = new(null, store, null, Path.Combine(root, "transfers"));
             windows.Add(window);
             window.Show();
             await WaitUntil(() => window.ActiveTab?.CurrentPath == dirA, "The first split window did not open the starting folder.");
@@ -353,7 +353,7 @@ internal static class SplitViewTests
                 saved.ActiveTabIndex == 0, "The split layout was not saved with the tab representative.");
             Check(saved.LastLocation == dirC, "The closing location did not follow the active pane.");
 
-            MainWindow reopened = new(null, store);
+            MainWindow reopened = new(null, store, null, Path.Combine(root, "transfers"));
             windows.Add(reopened);
             reopened.Show();
             await WaitUntil(() => reopened.ActiveTab?.CurrentPath == dirC, "The reopened window did not restore the active pane.");
@@ -378,7 +378,7 @@ internal static class SplitViewTests
                 savedThree.TabLayouts[0].Paths.SequenceEqual([dirB, dirC, dirD]) &&
                 savedThree.TabLayouts[0].ActivePaneIndex == 2 && savedThree.OpenTabs.SequenceEqual([dirD]),
                 "The three-pane layout and active rightmost pane were not saved.");
-            MainWindow reopenedThree = new(null, store);
+            MainWindow reopenedThree = new(null, store, null, Path.Combine(root, "transfers"));
             windows.Add(reopenedThree);
             reopenedThree.Show();
             await WaitUntil(() => reopenedThree.ActiveTab?.CurrentPath == dirD,
