@@ -12,6 +12,7 @@ using Avalonia.VisualTree;
 using NKExplorer.Configuration;
 using NKExplorer.UI;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
 using NKExplorer.Media;
 using NKExplorer.Shell;
@@ -28,7 +29,24 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         if (TransferWorker.IsWorkerInvocation(args))
-            return TransferWorker.Run();
+        {
+            DebugLog.InitializeWorker();
+            try { return TransferWorker.Run(); }
+            finally { DebugLog.Shutdown(); }
+        }
+        if (args.Length == 1 && args[0] == "--nk-debug-worker-probe")
+        {
+            DebugLog.InitializeWorker();
+            Console.WriteLine("ready");
+            string? line;
+            while ((line = Console.ReadLine()) is not null)
+            {
+                DebugLog.Event("worker-probe", line);
+                Console.WriteLine("ack");
+            }
+            DebugLog.Shutdown();
+            return 0;
+        }
         if (args.Length == 2 && args[0] == "--nk-transfer-parent")
         {
             // Test helper only: keeps a requesting parent alive so another test
@@ -64,6 +82,7 @@ internal static class Program
                 ("Settings Unicode persistence and invalid JSON recovery", TestSettings),
                 ("Settings fallback across profile locations", TestSettingsFallback),
                 ("Preference model and recent history persistence", PreferencesTests.TestPreferencesAndHistory),
+                ("Debug logging and live worker switch", DebugLogTests.RunAsync),
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Windows long-path registry preference", LongPathRegistryTests.RunAsync),
@@ -1901,6 +1920,7 @@ internal static class Program
                         await PathAndClickTests.RunClickBehaviorTests(sandbox);
                         await RecycleViewTests.RunAsync(sandbox);
                         await AdministratorLaunchTests.RunSettingsGeneralTest(sandbox);
+                        await DebugLogTests.RunSettingsUiAsync(sandbox);
                         FavoriteSettingsTests.Run(sandbox);
                         await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);

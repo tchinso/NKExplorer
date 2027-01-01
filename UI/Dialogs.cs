@@ -6,6 +6,7 @@ using Avalonia.Media;
 using System.Reflection;
 using System.Text;
 using NKExplorer.FileOperations;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.UI;
 
@@ -25,6 +26,7 @@ internal static class Dialogs
     /// </summary>
     public static async Task<bool> WarnAsync(Window owner, string title, string message)
     {
+        DebugLog.Event("warning", $"{title}: {message}");
         try
         {
             (Window dialog, Button ok, Button cancel) =
@@ -52,6 +54,7 @@ internal static class Dialogs
 
     private static void ShowMessage(Window owner, string title, string message, bool warning, bool confirm)
     {
+        if (warning) DebugLog.Event("warning", $"{title}: {message}");
         (Window dialog, Button ok, Button cancel) = BuildMessage(owner, title, message, warning, confirm);
         ok.Click += (_, _) => dialog.Close();
         cancel.Click += (_, _) => dialog.Close();

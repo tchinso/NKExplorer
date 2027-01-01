@@ -1,5 +1,7 @@
 using Avalonia;
+using Avalonia.Logging;
 using NKExplorer.Configuration;
+using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
 using NKExplorer.Shell;
 
@@ -14,7 +16,14 @@ internal static class Program
         // It must run before settings, elevation or Avalonia are initialized.
         if (TransferWorker.IsWorkerInvocation(args))
         {
-            Environment.ExitCode = TransferWorker.Run();
+            DebugLog.InitializeWorker();
+            try { Environment.ExitCode = TransferWorker.Run(); }
+            catch (Exception exception)
+            {
+                DebugLog.Exception("worker", "Transfer worker terminated unexpectedly.", exception);
+                throw;
+            }
+            finally { DebugLog.Shutdown(); }
             return;
         }
 
@@ -27,7 +36,18 @@ internal static class Program
 
         StartupDecision startup = PrepareStartup(args);
         if (!startup.ShouldContinue) return;
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(startup.Arguments);
+        DebugLog.InitializeMain(StartupSettings?.EnableDebugLogging == true);
+        try
+        {
+            DebugLog.Event("startup", "Starting NKExplorer.");
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(startup.Arguments);
+        }
+        catch (Exception exception)
+        {
+            DebugLog.Exception("startup", "Application terminated unexpectedly.", exception);
+            throw;
+        }
+        finally { DebugLog.Shutdown(); }
     }
 
     /// <summary>True for retired internal arguments; only the elevation child marker is still accepted.</summary>
@@ -76,5 +96,9 @@ internal static class Program
     public static AppBuilder BuildAvaloniaApp() =>
         AppBuilder.Configure<App>()
             .UsePlatformDetect()
-            .LogToTrace();
+            .LogToDelegate(message =>
+            {
+                System.Diagnostics.Trace.WriteLine(message);
+                DebugLog.Event("avalonia", message);
+            }, _ => DebugLog.IsEnabled ? LogEventLevel.Debug : LogEventLevel.Warning);
 }

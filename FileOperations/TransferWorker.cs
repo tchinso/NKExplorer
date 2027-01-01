@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.FileOperations;
 
@@ -42,6 +43,7 @@ internal static class TransferWorker
         }
         catch (Exception exception) when (exception is IOException or JsonException or NotSupportedException)
         {
+            DebugLog.Exception("transfer-worker", "Could not read the transfer request.", exception);
             return await RespondAsync(output, FailedExitCode,
                 TransferResult.Failed("작업 요청을 읽을 수 없습니다: " + exception.Message)).ConfigureAwait(false);
         }
@@ -49,9 +51,13 @@ internal static class TransferWorker
         string? validation = Validate(request);
         if (request is null || validation is not null)
         {
+            DebugLog.Event("transfer-worker", $"Invalid request: {validation}");
             return await RespondAsync(output, FailedExitCode,
                 TransferResult.Failed(validation ?? "작업 요청이 비어 있습니다.")).ConfigureAwait(false);
         }
+
+        if (DebugLog.IsEnabled)
+            DebugLog.Event("transfer-worker", $"Started id={request.Id}, move={request.Move}, destination={request.Destination}, sources={string.Join(" | ", request.Paths)}");
 
         TransferJournal journal;
         try
@@ -61,6 +67,7 @@ internal static class TransferWorker
         catch (Exception exception)
         {
             // No source or destination file has been touched yet.
+            DebugLog.Exception("transfer-worker", $"Could not create journal for id={request.Id}.", exception);
             return await RespondAsync(output, FailedExitCode, TransferResult.Failed(
                 "파일 작업 기록을 만들 수 없어 복사나 이동을 시작하지 않았습니다.\n" + exception.Message))
                 .ConfigureAwait(false);
@@ -85,6 +92,7 @@ internal static class TransferWorker
         catch (Exception exception)
         {
             journal.Dispose();
+            DebugLog.Exception("transfer-worker", $"File operation failed for id={request.Id}.", exception);
             return await RespondAsync(output, FailedExitCode,
                 TransferResult.Failed(exception.Message, mayHaveChangedFiles: true)).ConfigureAwait(false);
         }
@@ -111,6 +119,7 @@ internal static class TransferWorker
 
     private static async Task<int> RespondAsync(Stream output, int exitCode, TransferResult result)
     {
+        DebugLog.Event("transfer-worker", $"Result={result.Outcome}, exitCode={exitCode}, mayHaveChangedFiles={result.MayHaveChangedFiles}, message={result.Message}");
         try
         {
             var response = new TransferResponse(result.Outcome.ToString().ToLowerInvariant(), result.Message,
@@ -156,6 +165,9 @@ internal static class TransferWorker
         };
         if (dotnetHost) info.ArgumentList.Add(entryAssembly!);
         info.ArgumentList.Add(Argument);
+        DebugLog.ConfigureWorker(info);
+        if (DebugLog.IsEnabled)
+            DebugLog.Event("transfer", $"Starting id={request.Id}, move={request.Move}, destination={request.Destination}, sources={string.Join(" | ", request.Paths)}");
 
         Process? process = new();
         process.StartInfo = info;
@@ -170,6 +182,7 @@ internal static class TransferWorker
         catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or IOException
             or UnauthorizedAccessException or NotSupportedException)
         {
+            DebugLog.Exception("transfer", $"Could not start worker for id={request.Id}.", exception);
             process.Dispose();
             return TransferResult.Failed("파일 작업 프로세스를 시작할 수 없습니다: " + exception.Message);
         }
@@ -220,6 +233,7 @@ internal static class TransferWorker
             }
 
             int exitCode = process.ExitCode;
+            DebugLog.Event("transfer", $"Worker exited id={request.Id}, pid={process.Id}, exitCode={exitCode}, stderr={error.Trim()}");
             if (exitCode is not (SuccessExitCode or CancelledExitCode or FailedExitCode))
                 return TransferResult.Unknown($"작업 프로세스가 예기치 않게 종료되었습니다(코드 {exitCode}).");
 
@@ -247,6 +261,7 @@ internal static class TransferWorker
             };
             if (!MatchesExitCode(result.Outcome, exitCode))
                 return TransferResult.Unknown("작업 결과와 작업 프로세스의 종료 상태가 일치하지 않습니다.");
+            DebugLog.Event("transfer", $"Finished id={request.Id}, outcome={result.Outcome}, mayHaveChangedFiles={result.MayHaveChangedFiles}, message={result.Message}");
             return result;
         }
     }

@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.UI;
 
@@ -95,6 +96,7 @@ public partial class VerificationWindow : Window
     private async Task RunCheckAsync()
     {
         if (closed) { completion.TrySetResult(); return; }
+        DebugLog.Event("verification", $"Started source={source}, target={target}, directory={isDirectory}, longPaths={longPathsEnabled}");
         var sourceCts = new CancellationTokenSource();
         cancellation = sourceCts;
         checking = true;
@@ -108,6 +110,10 @@ public partial class VerificationWindow : Window
         {
             VerificationResult outcome = await service.VerifyAsync(source, target, isDirectory,
                 longPathsEnabled, progress, sourceCts.Token);
+            DebugLog.Event("verification", $"Finished source={source}, target={target}, cancelled={outcome.Cancelled}, matched={outcome.Matched}, compared={outcome.ComparedFiles}, errors={outcome.ErrorMismatches}, message={outcome.ErrorMessage}");
+            if (DebugLog.IsEnabled)
+                foreach (VerificationMismatch mismatch in outcome.Mismatches)
+                    DebugLog.Event("verification", $"Mismatch path={mismatch.RelativePath}, kind={mismatch.Kind}, reason={mismatch.Reason}");
             if (closed) return;
             result = outcome;
             checking = false;
@@ -115,6 +121,7 @@ public partial class VerificationWindow : Window
         }
         catch (OperationCanceledException) when (sourceCts.IsCancellationRequested)
         {
+            DebugLog.Event("verification", $"Cancelled source={source}, target={target}.");
             if (closed) return;
             checking = false;
             ShowCompletionControls();
@@ -123,6 +130,7 @@ public partial class VerificationWindow : Window
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or SecurityException or ArgumentException or NotSupportedException or InvalidOperationException)
         {
+            DebugLog.Exception("verification", $"Verification failed source={source}, target={target}.", exception);
             if (closed) return;
             checking = false;
             mismatches.Clear();

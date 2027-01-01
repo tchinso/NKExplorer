@@ -86,7 +86,7 @@ try {
             --self-contained true --no-restore `
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:PublishTrimmed=false -p:PublishReadyToRun=false `
-            -p:DebugType=None -p:DebugSymbols=false -p:NuGetAudit=false `
+            -p:DebugType=embedded -p:DebugSymbols=true -p:NuGetAudit=false `
             -o $publishDirectory
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 
@@ -101,7 +101,7 @@ try {
             --self-contained true --no-restore `
             -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -p:StartupHookSupport=false `
             -p:PublishTrimmed=false -p:PublishReadyToRun=false `
-            -p:DebugType=None -p:DebugSymbols=false -p:NuGetAudit=false `
+            -p:DebugType=embedded -p:DebugSymbols=true -p:NuGetAudit=false `
             -o $installedDirectory
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish (installed) failed with exit code $LASTEXITCODE." }
     }

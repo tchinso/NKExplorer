@@ -124,13 +124,17 @@ internal static class AdministratorLaunchTests
 
     internal static async Task RunSettingsGeneralTest(string sandbox)
     {
-        var dialog = new SettingsWindow(new UserSettings { AlwaysRunAsAdministrator = true }) { ShowInTaskbar = false };
+        var dialog = new SettingsWindow(new UserSettings { AlwaysRunAsAdministrator = true, EnableDebugLogging = true }) { ShowInTaskbar = false };
         try
         {
             dialog.Show();
             Dispatcher.UIThread.RunJobs();
             Check(dialog.FindControl<CheckBox>("AlwaysAdminBox") is { IsChecked: true },
                 "The general settings dialog did not load the saved administrator preference.");
+            Check(dialog.FindControl<CheckBox>("DebugLogBox") is { IsChecked: true } &&
+                dialog.BuildResult().EnableDebugLogging &&
+                dialog.FindControl<TextBlock>("DebugLogPathText")!.Text!.Contains(NKExplorer.Diagnostics.DebugLog.DirectoryPath),
+                "The debug logging preference or log location was not shown.");
             Check(dialog.FindControl<Button>("CreateShortcutButton") is null &&
                 dialog.FindControl<Button>("RemoveShortcutButton") is null &&
                 dialog.FindControl<TextBlock>("ShortcutStatusText") is null,
@@ -140,12 +144,16 @@ internal static class AdministratorLaunchTests
             Check(dialog.FindControl<CheckBox>("AlwaysAdminBox")!.IsChecked == false &&
                 !dialog.BuildResult().AlwaysRunAsAdministrator,
                 "Restoring defaults did not clear the administrator preference.");
+            Check(dialog.FindControl<CheckBox>("DebugLogBox")!.IsChecked == false &&
+                !dialog.BuildResult().EnableDebugLogging, "Restoring defaults did not disable debug logging.");
             Check(dialog.FindControl<CheckBox>("AlwaysAdminBox") is not null &&
                 dialog.FindControl<CheckBox>("LongPathsBox") is { IsChecked: true },
                 "Unrelated general settings changed while restoring defaults.");
             dialog.FindControl<CheckBox>("AlwaysAdminBox")!.IsChecked = true;
+            dialog.FindControl<CheckBox>("DebugLogBox")!.IsChecked = true;
             await Task.Yield();
-            Check(dialog.BuildResult().AlwaysRunAsAdministrator, "The administrator checkbox did not round-trip.");
+            Check(dialog.BuildResult().AlwaysRunAsAdministrator && dialog.BuildResult().EnableDebugLogging,
+                "The general checkboxes did not round-trip.");
         }
         finally
         {

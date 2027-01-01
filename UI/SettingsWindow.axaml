@@ -27,6 +27,8 @@
             <CheckBox x:Name="BackgroundUpBox" Content="배경을 두 번 클릭하면 상위 폴더로 이동" />
             <CheckBox x:Name="HiddenBox" Content="숨김 항목 표시" />
             <CheckBox x:Name="TileBox" Content="타일 보기 사용" />
+            <CheckBox x:Name="DebugLogBox" Content="디버그 로그 기록" />
+            <TextBlock x:Name="DebugLogPathText" Margin="24,-6,0,0" TextWrapping="Wrap" Classes="hint" />
           </StackPanel>
         </ScrollViewer>
       </TabItem>

@@ -27,6 +27,8 @@ public sealed class UserSettings
 
     public bool AlwaysRunAsAdministrator { get; set; }
 
+    public bool EnableDebugLogging { get; set; }
+
     public bool EnableLongPaths { get; set; } = true;
 
     public bool SingleClickOpen { get; set; }

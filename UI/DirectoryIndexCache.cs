@@ -1,6 +1,7 @@
 using System.IO;
 using Avalonia.Threading;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.UI;
 
@@ -106,6 +107,7 @@ internal sealed class DirectoryIndexCache : IDisposable
         }
 
         StartWatcher(current);
+        DebugLog.Event("index", $"Started root={current.Root}");
         StateChanged?.Invoke();
         _ = RunAsync(current);
     }
@@ -236,7 +238,11 @@ internal sealed class DirectoryIndexCache : IDisposable
             };
             FileSystemEventHandler changed = (_, _) => OnWatcherSignal(current);
             RenamedEventHandler renamed = (_, _) => OnWatcherSignal(current);
-            ErrorEventHandler error = (_, _) => OnWatcherSignal(current);
+            ErrorEventHandler error = (_, args) =>
+            {
+                DebugLog.Exception("index", $"Index watcher failed root={current.Root}.", args.GetException());
+                OnWatcherSignal(current);
+            };
             watcher.Changed += changed;
             watcher.Created += changed;
             watcher.Deleted += changed;
@@ -248,6 +254,7 @@ internal sealed class DirectoryIndexCache : IDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            DebugLog.Exception("index", $"Could not watch root={current.Root}.", error);
             current.WatcherUnavailable = true;
         }
     }
@@ -287,6 +294,7 @@ internal sealed class DirectoryIndexCache : IDisposable
         }
         catch (Exception error)
         {
+            DebugLog.Exception("index", $"Indexing failed root={current.Root}.", error);
             post(() => Finish(current, DirectoryIndexOutcome.Failed, error.Message, 0));
             return;
         }
@@ -306,6 +314,7 @@ internal sealed class DirectoryIndexCache : IDisposable
 
     private void Finish(IndexJob current, DirectoryIndexOutcome outcome, string? message, int missingCount)
     {
+        DebugLog.Event("index", $"Finished root={current.Root}, outcome={outcome}, inaccessible={missingCount}, message={message}");
         if (disposed) { current.DisposeResources(); return; }
         bool changedDuringBuild;
         lock (stateLock)
@@ -326,6 +335,7 @@ internal sealed class DirectoryIndexCache : IDisposable
 
     private void Commit(IndexJob current, DirectoryIndexSnapshot snapshot)
     {
+        DebugLog.Event("index", $"Index built root={snapshot.Root}, inaccessible={snapshot.InaccessibleDirectoryCount}, changed={current.Changed}");
         if (disposed) { current.DisposeResources(); return; }
         IndexedRoot? replaced = null;
         IndexedRoot? evicted = null;

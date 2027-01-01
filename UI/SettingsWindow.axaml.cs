@@ -6,6 +6,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using NKExplorer.Configuration;
+using NKExplorer.Diagnostics;
 using NKExplorer.Shell;
 
 namespace NKExplorer.UI;
@@ -49,6 +50,7 @@ public partial class SettingsWindow : Window
         ContextMenuFavoriteLabels = menuFavorites.Where(row => !ContextMenuFavorites.IsBuiltInId(row.Key))
             .ToDictionary(row => row.Key, row => row.Label, StringComparer.OrdinalIgnoreCase),
         AlwaysRunAsAdministrator = AlwaysAdminBox.IsChecked == true,
+        EnableDebugLogging = DebugLogBox.IsChecked == true,
         EnableLongPaths = LongPathsBox.IsChecked == true,
         SingleClickOpen = SingleClickBox.IsChecked == true,
         SingleClickDoubleClickProperties = SingleClickActionBox.SelectedIndex == 1,
@@ -76,6 +78,8 @@ public partial class SettingsWindow : Window
     {
         if (loadFavorites) LoadFavorites(s);
         AlwaysAdminBox.IsChecked = s.AlwaysRunAsAdministrator;
+        DebugLogBox.IsChecked = s.EnableDebugLogging;
+        DebugLogPathText.Text = $"저장 위치: {DebugLog.DirectoryPath}\n파일 경로와 오류 세부 정보가 포함될 수 있습니다.";
         LongPathsBox.IsChecked = s.EnableLongPaths;
         SingleClickBox.IsChecked = s.SingleClickOpen;
         SingleClickActionBox.SelectedIndex = s.SingleClickDoubleClickProperties ? 1 : 0;

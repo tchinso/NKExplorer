@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.UI;
 
@@ -80,6 +81,7 @@ public partial class ArchiveCheckWindow : Window
     private async Task RunScanAsync()
     {
         if (closed) { scanCompletion.TrySetResult(); return; }
+        DebugLog.Event("archive-check", $"Started folder={folder}, longPaths={longPathsEnabled}");
         var source = new CancellationTokenSource();
         cancellation = source;
         scanning = true;
@@ -92,6 +94,10 @@ public partial class ArchiveCheckWindow : Window
         try
         {
             ArchiveScanSummary result = await service.ScanAsync(folder, longPathsEnabled, progress, source.Token);
+            DebugLog.Event("archive-check", $"Finished folder={folder}, cancelled={result.Cancelled}, checked={result.CheckedArchives}, damaged={result.SuspectedDamage}, inconclusive={result.Inconclusive}, inaccessible={result.InaccessibleDirectories}");
+            if (DebugLog.IsEnabled)
+                foreach (ArchiveScanIssue issue in result.Issues)
+                    DebugLog.Event("archive-check", $"Issue path={issue.Path}, status={issue.Status}, reason={issue.Reason}");
             if (closed) return;
             summary = result;
             scanning = false;
@@ -99,6 +105,7 @@ public partial class ArchiveCheckWindow : Window
         }
         catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
+            DebugLog.Event("archive-check", $"Cancelled folder={folder}.");
             if (closed) return;
             scanning = false;
             ShowCompletionControls();
@@ -107,6 +114,7 @@ public partial class ArchiveCheckWindow : Window
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or SecurityException or ArgumentException or NotSupportedException or InvalidOperationException)
         {
+            DebugLog.Exception("archive-check", $"Scan failed folder={folder}.", exception);
             if (closed) return;
             scanning = false;
             issues.Clear();

@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
 
 namespace NKExplorer.UI;
@@ -339,6 +340,7 @@ internal sealed class ExplorerTab : IDisposable
 
     private async Task LoadAsync(string input, NavigationKind kind, int newHistoryIndex)
     {
+        DebugLog.Event("navigation", $"Requested path={input}, current={CurrentPath}, kind={kind}, longPaths={longPathsEnabled}");
         string path;
         try
         {
@@ -346,6 +348,7 @@ internal sealed class ExplorerTab : IDisposable
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
+            DebugLog.Exception("navigation", $"Invalid path={input}.", exception);
             Error = exception.Message;
             StateChanged?.Invoke(this);
             return;
@@ -359,6 +362,7 @@ internal sealed class ExplorerTab : IDisposable
         if (!longPathsEnabled && !isCurrentParent && PathPolicy.IsLongPath(path))
         {
             Error = "260자 이상의 긴 경로는 설정 > 일반의 '긴 경로(260자 이상) 지원'을 켜야 열 수 있습니다.";
+            DebugLog.Event("navigation", $"Rejected long path={path}: {Error}");
             StateChanged?.Invoke(this);
             return;
         }
@@ -375,6 +379,7 @@ internal sealed class ExplorerTab : IDisposable
         {
             List<FileEntry> entries = await listing.ListAsync(path, new DirectoryQuery { ShowHidden = true, SkipSort = true }, cancellation.Token);
             if (cancellation.IsCancellationRequested || closing) return;
+            DebugLog.Event("navigation", $"Listed path={path}, entries={entries.Count}");
             bool changedLocation = !string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase);
             if (changedLocation)
             {
@@ -417,6 +422,7 @@ internal sealed class ExplorerTab : IDisposable
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            DebugLog.Exception("navigation", $"Could not load path={path}.", exception);
             if (!cancellation.IsCancellationRequested && !closing) Error = exception.Message;
         }
         finally
@@ -706,7 +712,11 @@ internal sealed class ExplorerTab : IDisposable
                 };
                 FileSystemEventHandler changed = (_, _) => QueueRefresh();
                 RenamedEventHandler renamed = (_, _) => QueueRefresh();
-                ErrorEventHandler error = (_, _) => QueueRefresh();
+                ErrorEventHandler error = (_, args) =>
+                {
+                    DebugLog.Exception("watcher", $"Folder watcher failed path={path}.", args.GetException());
+                    QueueRefresh();
+                };
                 candidate.Changed += changed;
                 candidate.Created += changed;
                 candidate.Deleted += changed;
@@ -719,7 +729,8 @@ internal sealed class ExplorerTab : IDisposable
                     else watcher = candidate;
                 });
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+            { DebugLog.Exception("watcher", $"Could not watch path={path}.", exception); }
         });
     }
 

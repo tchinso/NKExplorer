@@ -11,6 +11,7 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using NKExplorer.Configuration;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
 using NKExplorer.Shell;
 using ShapePath = Avalonia.Controls.Shapes.Path;
@@ -160,6 +161,8 @@ public sealed partial class MainWindow : Window
     {
         if (initialTabOpened) return;
         initialTabOpened = true;
+        if (DebugLog.StartupFailure is { } logFailure)
+            Dialogs.Warn(this, "디버그 로그", $"디버그 로그를 기록할 수 없습니다.\n{DebugLog.DirectoryPath}\n\n{logFailure}");
         if (initialPath is null && settings.TabLayouts.Count > 0)
         {
             foreach (TabLayoutSettings layout in settings.TabLayouts)
@@ -1219,8 +1222,10 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception exception)
         {
+            DebugLog.Exception("transfer", $"Unexpected transfer error id={request.Id}.", exception);
             result = TransferResult.Unknown(exception.Message);
         }
+        DebugLog.Event("transfer", $"UI result id={request.Id}, outcome={result.Outcome}, mayHaveChangedFiles={result.MayHaveChangedFiles}, message={result.Message}");
 
         // Changed snapshots stay searchable, but their index buttons turn red.
         // Only paths the operation may actually have touched are marked.
@@ -1346,6 +1351,7 @@ public sealed partial class MainWindow : Window
 
         foreach (FileEntry entry in selected)
         {
+            DebugLog.Event("delete", $"Requested path={entry.FullPath}, directory={entry.IsDirectory}");
             try
             {
                 if (!PathMatchesEntry(entry))
@@ -1354,6 +1360,7 @@ public sealed partial class MainWindow : Window
                     continue;
                 }
                 RecycleFileOperations.DeleteResult result = await RecycleFileOperations.RecycleAsync(entry.FullPath, Handle);
+                DebugLog.Event("delete", $"Recycle result path={entry.FullPath}, deleted={result.Deleted}, needsConfirmation={result.NeedsConfirmation}");
                 if (result.NeedsConfirmation)
                 {
                     bool confirmed = await Dialogs.ConfirmAsync(this, "삭제",
@@ -1397,6 +1404,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (name is null || name == entry.Name) return;
+        DebugLog.Event("rename", $"Requested path={entry.FullPath}, newName={name}");
         if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
             Dialogs.Warn(this, "이름 바꾸기", "사용할 수 없는 이름입니다.");
@@ -1626,6 +1634,12 @@ public sealed partial class MainWindow : Window
         if (closing) return;
         bool savedRecentBefore = settings.SaveRecentOnExit;
         CopyEditableSettings(result, settings);
+        if (!DebugLog.SetEnabled(settings.EnableDebugLogging, out string? logError))
+        {
+            settings.EnableDebugLogging = false;
+            Dialogs.Warn(this, "디버그 로그", $"디버그 로그를 기록할 수 없습니다.\n{DebugLog.DirectoryPath}\n\n{logError}");
+        }
+        DebugLog.Event("settings", $"Settings applied; longPaths={settings.EnableLongPaths}, hidden={settings.ShowHiddenFiles}, tile={settings.UseTileView}.");
         await ApplySettingsAsync();
         if (savedRecentBefore && !settings.SaveRecentOnExit)
         {
@@ -1651,6 +1665,7 @@ public sealed partial class MainWindow : Window
         to.ContextMenuFavoriteOrder = [.. from.ContextMenuFavoriteOrder];
         to.ContextMenuFavoriteLabels = new Dictionary<string, string>(from.ContextMenuFavoriteLabels, StringComparer.OrdinalIgnoreCase);
         to.AlwaysRunAsAdministrator = from.AlwaysRunAsAdministrator;
+        to.EnableDebugLogging = from.EnableDebugLogging;
         to.EnableLongPaths = from.EnableLongPaths;
         to.SingleClickOpen = from.SingleClickOpen;
         to.SingleClickDoubleClickProperties = from.SingleClickDoubleClickProperties;
@@ -1979,6 +1994,9 @@ public sealed partial class MainWindow : Window
         finally { transferCoordinator.End(); }
     }
 
-    private void ShowError(string message, Exception exception) =>
+    private void ShowError(string message, Exception exception)
+    {
+        DebugLog.Exception("ui-error", message, exception);
         Dialogs.Warn(this, "NKExplorer", $"{message}\n\n{exception.Message}");
+    }
 }
