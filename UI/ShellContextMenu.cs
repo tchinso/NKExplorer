@@ -12,6 +12,7 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using NKExplorer.Configuration;
+using NKExplorer.Diagnostics;
 using NKExplorer.Shell;
 using ShapePath = Avalonia.Controls.Shapes.Path;
 
@@ -24,17 +25,21 @@ namespace NKExplorer.UI;
 /// </summary>
 internal static class ShellContextMenu
 {
-    public static void Show(Window owner, string[] paths, PixelPoint screenLocation,
+    private static long nextRequestId;
+
+    public static ContextMenu? Show(Window owner, string[] paths, PixelPoint screenLocation,
         ISet<string> favoriteCommandIds, Action saveFavorites, CancellationToken cancellationToken,
         IReadOnlyList<ShellContextAppCommand>? appCommands = null,
         IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
-        if (paths.Length == 0) return;
+        if (paths.Length == 0) return null;
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         string[] selection = (string[])paths.Clone();
-        ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForSelection(ownerHandle, selection, location), cancellationToken, appCommands,
+        long requestId = Interlocked.Increment(ref nextRequestId);
+        DebugLog.Event("context-menu", $"id={requestId}; selection={string.Join(" | ", selection)}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
+        return ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
+            () => ShellMenuSession.ForSelection(ownerHandle, selection, location, requestId), cancellationToken, requestId, appCommands,
             favoriteOrder, favoriteLabels);
     }
 
@@ -45,8 +50,10 @@ internal static class ShellContextMenu
     {
         DrawingPoint location = ToDrawingPoint(screenLocation);
         IntPtr ownerHandle = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        long requestId = Interlocked.Increment(ref nextRequestId);
+        DebugLog.Event("context-menu", $"id={requestId}; background={directoryPath}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location), cancellationToken,
+            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location, requestId), cancellationToken, requestId,
             appCommands, favoriteOrder, favoriteLabels);
     }
 
@@ -71,21 +78,24 @@ internal static class ShellContextMenu
 
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
 
-    private static void ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
+    private static ContextMenu? ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
         Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken,
+        long requestId,
         IReadOnlyList<ShellContextAppCommand>? appCommands = null,
         IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
         try
         {
             var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken,
-                appCommands, favoriteOrder, favoriteLabels);
-            presenter.Show(location);
+                requestId, appCommands, favoriteOrder, favoriteLabels);
+            return presenter.Show(location);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
             ArgumentException or InvalidOperationException or Win32Exception)
         {
+            DebugLog.Exception("context-menu", $"id={requestId}; could not create menu presenter.", exception);
             Dialogs.Warn(owner, "NKExplorer", $"Windows 메뉴를 열 수 없습니다.\n{exception.Message}");
+            return null;
         }
     }
 
@@ -94,6 +104,7 @@ internal static class ShellContextMenu
         private readonly Window owner;
         private readonly ISet<string> favorites;
         private readonly CancellationToken cancellationToken;
+        private readonly long requestId;
         private readonly SynchronizationContext synchronizationContext;
         private readonly ShellMenuWorker worker;
         private readonly ShellMenuBuilder builder;
@@ -111,16 +122,18 @@ internal static class ShellContextMenu
 
         internal MenuPresenter(Window owner, Func<ShellMenuSession> createSession,
             ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken,
+            long requestId,
             IReadOnlyList<ShellContextAppCommand>? appCommands = null,
             IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
         {
             this.owner = owner;
             this.favorites = favorites;
             this.cancellationToken = cancellationToken;
+            this.requestId = requestId;
             this.appCommands = appCommands;
             this.favoriteOrder = favoriteOrder;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
-            worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError);
+            worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError, requestId);
             builder = new ShellMenuBuilder(favorites, saveFavorites,
                 command => Invoke(session => InvokeShellCommand(session, command)),
                 () =>
@@ -135,6 +148,7 @@ internal static class ShellContextMenu
                 appCommands?.FirstOrDefault(command => command.ShellVerb == "paste")?.IsEnabled);
             root.Closed += (_, _) =>
             {
+                DebugLog.Event("context-menu", $"id={requestId}; popup closed.");
                 closed = true;
                 // The popup closes before a clicked command is posted. Defer
                 // shutdown so the command is posted to the shell STA first.
@@ -142,12 +156,15 @@ internal static class ShellContextMenu
             };
         }
 
-        internal void Show(PixelPoint location)
+        internal ContextMenu Show(PixelPoint location)
         {
+            DebugLog.Event("context-menu", $"id={requestId}; creating popup.");
             FillLoading(root.Items, appCommands, favoriteOrder);
             Position(root, location);
             root.Open(owner);
+            DebugLog.Event("context-menu", $"id={requestId}; popup opened; starting shell worker.");
             worker.Start();
+            return root;
         }
 
         private void Position(ContextMenu menu, PixelPoint screenLocation)
@@ -160,11 +177,14 @@ internal static class ShellContextMenu
         private void PopulateMenu(IReadOnlyList<ShellMenuEntry> entries)
         {
             if (closed) return;
+            DebugLog.Event("context-menu", $"id={requestId}; populating {entries.Count} shell entries.");
             FillLoaded(root.Items, appCommands, builder.Build(entries), favoriteOrder);
+            DebugLog.Event("context-menu", $"id={requestId}; menu populated.");
         }
 
         private void Invoke(Action<ShellMenuSession> action)
         {
+            DebugLog.Event("context-menu", $"id={requestId}; invoking command.");
             commandRequested = true;
             worker.Invoke(action);
         }
@@ -186,6 +206,7 @@ internal static class ShellContextMenu
 
         private void ShowError(Exception exception)
         {
+            DebugLog.Exception("context-menu", $"id={requestId}; shell menu failed.", exception);
             if (closed)
             {
                 if (commandRequested)
@@ -199,6 +220,7 @@ internal static class ShellContextMenu
         {
             if (disposed || !closed) return;
             disposed = true;
+            DebugLog.Event("context-menu", $"id={requestId}; stopping shell worker.");
             worker.Stop();
             root.Items.Clear();
         }

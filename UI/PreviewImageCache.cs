@@ -92,6 +92,7 @@ internal sealed class PreviewImageCache : IDisposable
 
     private void ResetImageRequests()
     {
+        DebugLog.Event("preview", $"Image view changed; generation={imageGeneration}; pending={pendingImages.Count}; deferred={deferred.Count}.");
         imageGeneration++;
         pendingImages.Clear();
         deferred.Clear();
@@ -164,6 +165,7 @@ internal sealed class PreviewImageCache : IDisposable
     /// <summary>Drops every cached image, for example after navigating to another folder.</summary>
     internal void Reset()
     {
+        DebugLog.Event("preview", $"Reset requested; generation={generation}; images={pendingImages.Count}; metadata={pendingMetadata.Count}.");
         generation++;
         imageGeneration++;
         cancellation.Cancel();
@@ -185,7 +187,7 @@ internal sealed class PreviewImageCache : IDisposable
     private async Task LoadImageAsync(EntryPreview preview, FileEntry entry, string key, int requestGeneration, CancellationToken token)
     {
         // Navigation cancels obsolete previews; this is not an image extraction error.
-        using var expectedCancellation = DebugLog.SuppressExpectedCancellation(token);
+        using var expectedCancellation = DebugLog.ClassifyExpectedCancellation(token);
         ThumbnailPixels? pixels = null;
         try
         {
@@ -454,6 +456,7 @@ internal sealed class PreviewImageCache : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        DebugLog.Event("preview", $"Disposing; generation={generation}; images={pendingImages.Count}; metadata={pendingMetadata.Count}.");
         disposed = true;
         StopDeferredTimer();
         cancellation.Cancel();

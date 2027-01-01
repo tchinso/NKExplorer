@@ -776,9 +776,12 @@ public sealed partial class MainWindow : Window
 
     private void ShowContextMenu(ExplorerTab tab, ExplorerContextRequest request)
     {
+        DebugLog.Event("context-menu", $"Requested background={request.Background}; path={tab.CurrentPath}; " +
+            $"screen={request.ScreenPoint}; selected={tab.SelectedCount}.");
         if (tab.CurrentPath is null) return;
         IReadOnlyList<FileEntry> selectedEntries = tab.SelectedLiveEntries();
         string[] selection = selectedEntries.Select(entry => entry.FullPath).ToArray();
+        DebugLog.Event("context-menu", $"Resolved selection: {string.Join(" | ", selection)}");
         if (!request.Background && selectedEntries.Count > 0 &&
             !EnsureEntriesAvailable(selectedEntries, "메뉴에서 작업할")) return;
         if (!request.Background && selection.Length > 1 && HasDifferentParents(selection))
@@ -1639,6 +1642,7 @@ public sealed partial class MainWindow : Window
             settings.EnableDebugLogging = false;
             Dialogs.Warn(this, "디버그 로그", $"디버그 로그를 기록할 수 없습니다.\n{DebugLog.DirectoryPath}\n\n{logError}");
         }
+        DiagnosticMonitor.StartIfEnabled();
         DebugLog.Event("settings", $"Settings applied; longPaths={settings.EnableLongPaths}, hidden={settings.ShowHiddenFiles}, tile={settings.UseTileView}.");
         await ApplySettingsAsync();
         if (savedRecentBefore && !settings.SaveRecentOnExit)

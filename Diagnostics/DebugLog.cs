@@ -20,6 +20,8 @@ internal static class DebugLog
     private static StreamWriter? writer;
     private static bool isWorker;
     private static bool enabled;
+    private static bool collectWorkerDiagnostics;
+    private static int workerDiagnosticsStarted;
     private static int handlersRegistered;
     private static int sequence;
     [ThreadStatic] private static bool insideLogger;
@@ -58,6 +60,8 @@ internal static class DebugLog
         StartupFailure = null;
         directory = directoryPath ?? DefaultDirectory;
         isWorker = false;
+        collectWorkerDiagnostics = false;
+        workerDiagnosticsStarted = 0;
         gateName = @"Local\NKExplorer-Debug-" + Guid.NewGuid().ToString("N");
         try
         {
@@ -80,7 +84,7 @@ internal static class DebugLog
         startInfo.Environment[DirectoryVariable] = directory;
     }
 
-    internal static void InitializeWorker()
+    internal static void InitializeWorker(string description = "Transfer worker", bool collectRuntimeDiagnostics = true)
     {
         string? name = Environment.GetEnvironmentVariable(GateVariable);
         string? path = Environment.GetEnvironmentVariable(DirectoryVariable);
@@ -88,10 +92,13 @@ internal static class DebugLog
         try
         {
             gate = EventWaitHandle.OpenExisting(name);
+            gateName = name;
             directory = path;
             isWorker = true;
+            collectWorkerDiagnostics = collectRuntimeDiagnostics;
+            workerDiagnosticsStarted = 0;
             RegisterHandlers();
-            Event("worker", "Transfer worker started.");
+            Event("worker", $"{description} started.");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             System.Security.SecurityException or WaitHandleCannotBeOpenedException or ArgumentException)
@@ -128,7 +135,6 @@ internal static class DebugLog
                 gate?.Set();
                 Volatile.Write(ref enabled, true);
                 WriteHeader();
-                return true;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
                 System.Security.SecurityException or ArgumentException or NotSupportedException)
@@ -141,6 +147,8 @@ internal static class DebugLog
             }
             finally { insideLogger = false; }
         }
+        DiagnosticObservers.Start();
+        return true;
     }
 
     internal static void Event(string category, string message) => Write(category, message, null, false);
@@ -154,12 +162,14 @@ internal static class DebugLog
         AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             Write("unhandled", $"Terminating={args.IsTerminating}", args.ExceptionObject as Exception, true);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            Event("process-exit", $"CLR ProcessExit event; exitCode={Environment.ExitCode}.");
         TaskScheduler.UnobservedTaskException += (_, args) =>
             Write("unobserved-task", "A background task fault was not observed.", args.Exception, true);
     }
 
-    /// <summary>Excludes a known cancellation from first-chance logging in this async operation.</summary>
-    internal static CancellationScope SuppressExpectedCancellation(CancellationToken token) => new(token);
+    /// <summary>Identifies a known cancellation so it is logged as cancellation rather than an error.</summary>
+    internal static CancellationScope ClassifyExpectedCancellation(CancellationToken token) => new(token);
 
     internal readonly struct CancellationScope : IDisposable
     {
@@ -178,7 +188,11 @@ internal static class DebugLog
     {
         if (args.Exception is OperationCanceledException canceled &&
             ExpectedCancellation.Value is { } expected && expected.IsCancellationRequested &&
-            canceled.CancellationToken == expected) return;
+            canceled.CancellationToken == expected)
+        {
+            Write("cancellation", "An obsolete preview request was cancelled.", args.Exception, false);
+            return;
+        }
 
         Write("exception", "Exception thrown (may be handled by the application).", args.Exception, true);
     }
@@ -186,6 +200,11 @@ internal static class DebugLog
     private static void Write(string category, string message, Exception? exception, bool includeCurrentStack)
     {
         if (insideLogger || !IsEnabled) return;
+        if (isWorker && collectWorkerDiagnostics && Interlocked.CompareExchange(ref workerDiagnosticsStarted, 1, 0) == 0)
+        {
+            DiagnosticObservers.Start();
+            DiagnosticMonitor.StartIfEnabled();
+        }
         insideLogger = true;
         try
         {

@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Logging;
+using Avalonia.Threading;
 using NKExplorer.Configuration;
 using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
@@ -12,11 +13,18 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (DiagnosticMonitor.IsInvocation(args))
+        {
+            Environment.ExitCode = DiagnosticMonitor.Run(args);
+            return;
+        }
+
         // The copy/move worker is an internal mode of this same executable.
         // It must run before settings, elevation or Avalonia are initialized.
         if (TransferWorker.IsWorkerInvocation(args))
         {
             DebugLog.InitializeWorker();
+            DiagnosticMonitor.Enable();
             try { Environment.ExitCode = TransferWorker.Run(); }
             catch (Exception exception)
             {
@@ -37,6 +45,9 @@ internal static class Program
         StartupDecision startup = PrepareStartup(args);
         if (!startup.ShouldContinue) return;
         DebugLog.InitializeMain(StartupSettings?.EnableDebugLogging == true);
+        DiagnosticMonitor.Enable();
+        Dispatcher.UIThread.UnhandledException += (_, eventArgs) =>
+            DebugLog.Exception("ui-unhandled", "An Avalonia dispatcher callback failed.", eventArgs.Exception);
         try
         {
             DebugLog.Event("startup", "Starting NKExplorer.");
@@ -98,7 +109,7 @@ internal static class Program
             .UsePlatformDetect()
             .LogToDelegate(message =>
             {
-                System.Diagnostics.Trace.WriteLine(message);
+                DiagnosticObservers.WritePlatformTrace(message);
                 DebugLog.Event("avalonia", message);
             }, _ => DebugLog.IsEnabled ? LogEventLevel.Debug : LogEventLevel.Warning);
 }

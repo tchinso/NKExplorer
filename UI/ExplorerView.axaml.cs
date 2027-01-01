@@ -8,6 +8,7 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using System.Runtime.InteropServices;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.UI;
 
@@ -483,8 +484,10 @@ public sealed partial class ExplorerView : UserControl
         PointerPoint point = e.GetCurrentPoint(List);
         if (point.Properties.IsRightButtonPressed)
         {
+            DebugLog.Event("input", $"Right pointer press; source={e.Source?.GetType().FullName}; position={point.Position}; path={BackgroundPath}.");
             CancelPendingOpen();
             EntryPreview? target = PreviewAt(e.Source as Visual);
+            DebugLog.Event("input", $"Right pointer target={target?.FullPath ?? "(background)"}; selected={SelectedCount}.");
             if (target is not null && !IsSelected(target))
             {
                 SelectSingle(target);

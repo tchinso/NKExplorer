@@ -1,4 +1,5 @@
 using System.Windows.Forms;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.Shell;
 
@@ -13,18 +14,20 @@ internal sealed class ShellMenuWorker
     private readonly Func<ShellMenuSession> createSession;
     private readonly Action<IReadOnlyList<ShellMenuEntry>> ready;
     private readonly Action<Exception> failed;
+    private readonly long requestId;
     private SynchronizationContext? worker;
     private ShellMenuSession? session;
     private bool stopped;
     private int pendingCommands;
 
     internal ShellMenuWorker(SynchronizationContext ui, Func<ShellMenuSession> createSession,
-        Action<IReadOnlyList<ShellMenuEntry>> ready, Action<Exception> failed)
+        Action<IReadOnlyList<ShellMenuEntry>> ready, Action<Exception> failed, long requestId = 0)
     {
         this.ui = ui;
         this.createSession = createSession;
         this.ready = ready;
         this.failed = failed;
+        this.requestId = requestId;
     }
 
     internal void Start()
@@ -40,10 +43,12 @@ internal sealed class ShellMenuWorker
 
     private void Run()
     {
+        DebugLog.Event("context-menu", $"id={requestId}; shell worker started; apartment={Thread.CurrentThread.GetApartmentState()}.");
         WindowsFormsSynchronizationContext? context = null;
         try
         {
             Application.OleRequired();
+            DebugLog.Event("context-menu", $"id={requestId}; OLE initialized.");
             context = new WindowsFormsSynchronizationContext();
             SynchronizationContext.SetSynchronizationContext(context);
             lock (stateLock)
@@ -52,27 +57,39 @@ internal sealed class ShellMenuWorker
                 worker = context;
             }
 
+            DebugLog.Event("context-menu", $"id={requestId}; creating shell session.");
             session = createSession();
+            DebugLog.Event("context-menu", $"id={requestId}; reading shell entries.");
             IReadOnlyList<ShellMenuEntry> entries = session.ReadEntries();
+            DebugLog.Event("context-menu", $"id={requestId}; read {entries.Count} shell entries.");
             lock (stateLock)
             {
                 if (stopped) return;
             }
-            ui.Post(_ => ready(entries), null);
+            ui.Post(_ =>
+            {
+                try { ready(entries); }
+                catch (Exception error) { ReportFailure(error); }
+            }, null);
             Application.Run();
         }
         catch (Exception exception)
         {
             bool report;
             lock (stateLock) report = !stopped;
-            if (report) ui.Post(_ => failed(exception), null);
+            if (report) ReportFailure(exception);
+            else DebugLog.Exception("context-menu", $"id={requestId}; shell worker failed after closing.", exception);
         }
         finally
         {
-            session?.Dispose();
+            DebugLog.Event("context-menu", $"id={requestId}; releasing shell session.");
+            try { session?.Dispose(); }
+            catch (Exception error) { DebugLog.Exception("context-menu", $"id={requestId}; shell session cleanup failed.", error); }
             session = null;
             lock (stateLock) worker = null;
-            context?.Dispose();
+            try { context?.Dispose(); }
+            catch (Exception error) { DebugLog.Exception("context-menu", $"id={requestId}; shell thread cleanup failed.", error); }
+            DebugLog.Event("context-menu", $"id={requestId}; shell worker stopped.");
         }
     }
 
@@ -90,7 +107,7 @@ internal sealed class ShellMenuWorker
                 }
                 catch (Exception exception)
                 {
-                    ui.Post(_ => failed(exception), null);
+                    ReportFailure(exception);
                 }
                 finally
                 {
@@ -105,6 +122,26 @@ internal sealed class ShellMenuWorker
                     if (exit) Application.ExitThread();
                 }
             }, null);
+        }
+    }
+
+    private void ReportFailure(Exception error)
+    {
+        DebugLog.Exception("context-menu", $"id={requestId}; shell operation failed.", error);
+        try
+        {
+            ui.Post(_ =>
+            {
+                try { failed(error); }
+                catch (Exception callbackError)
+                {
+                    DebugLog.Exception("context-menu", $"id={requestId}; failure reporting failed.", callbackError);
+                }
+            }, null);
+        }
+        catch (Exception postError)
+        {
+            DebugLog.Exception("context-menu", $"id={requestId}; could not report shell failure to UI.", postError);
         }
     }
 

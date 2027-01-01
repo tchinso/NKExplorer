@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
+using NKExplorer.Diagnostics;
 
 namespace NKExplorer.Shell;
 
@@ -11,19 +12,23 @@ internal sealed class ShellMenuSession : IDisposable
     internal const uint AppPasteCommand = 0x8000;
     private readonly IntPtr owner;
     private readonly Point point;
+    private readonly long requestId;
     private readonly List<IntPtr> ownedPidls = [];
     private NativeShell.IShellFolder? ownedFolder;
     private string[]? selection;
     private NativeShell.IContextMenu? contextMenu;
     private IntPtr nativeMenu;
 
-    private ShellMenuSession(IntPtr owner, Point point)
+    private ShellMenuSession(IntPtr owner, Point point, long requestId)
     {
         this.owner = owner;
         this.point = point;
+        this.requestId = requestId;
     }
 
-    internal static ShellMenuSession ForSelection(IntPtr owner, string[] paths, Point point)
+    private void Trace(string message) => DebugLog.Event("context-menu-native", $"id={requestId}; {message}");
+
+    internal static ShellMenuSession ForSelection(IntPtr owner, string[] paths, Point point, long requestId = 0)
     {
         if (paths.Length == 0)
             throw new ArgumentException("선택한 항목이 없습니다.", nameof(paths));
@@ -33,7 +38,7 @@ internal sealed class ShellMenuSession : IDisposable
         if (paths.Skip(1).Any(path => !string.Equals(GetParent(path), expectedParent, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("같은 폴더에 있는 항목만 함께 선택할 수 있습니다.", nameof(paths));
 
-        var session = new ShellMenuSession(owner, point);
+        var session = new ShellMenuSession(owner, point, requestId);
         session.selection = (string[])paths.Clone();
         NativeShell.IShellFolder? parent = null;
         IntPtr contextPointer = IntPtr.Zero;
@@ -41,17 +46,25 @@ internal sealed class ShellMenuSession : IDisposable
         {
             foreach (string path in paths)
             {
+                session.Trace($"SHParseDisplayName starting; path={path}");
                 int hr = NativeShell.SHParseDisplayName(path, IntPtr.Zero, out IntPtr pidl, 0, out _);
+                session.Trace($"SHParseDisplayName finished; hr=0x{hr:X8}; pidl=0x{pidl.ToInt64():X}");
                 Marshal.ThrowExceptionForHR(hr);
                 session.ownedPidls.Add(pidl);
             }
 
-            Marshal.ThrowExceptionForHR(NativeShell.SHBindToParent(
-                session.ownedPidls[0], NativeShell.ShellFolderId, out parent, out _));
+            session.Trace("SHBindToParent starting");
+            int bindResult = NativeShell.SHBindToParent(session.ownedPidls[0], NativeShell.ShellFolderId, out parent, out _);
+            session.Trace($"SHBindToParent finished; hr=0x{bindResult:X8}");
+            Marshal.ThrowExceptionForHR(bindResult);
 
             IntPtr[] childPidls = session.ownedPidls.Select(NativeShell.ILFindLastID).ToArray();
-            Marshal.ThrowExceptionForHR(parent.GetUIObjectOf(owner, (uint)childPidls.Length,
-                childPidls, NativeShell.ContextMenuId, IntPtr.Zero, out contextPointer));
+            session.Trace($"GetUIObjectOf starting; count={childPidls.Length}");
+            int menuResult = parent.GetUIObjectOf(owner, (uint)childPidls.Length,
+                childPidls, NativeShell.ContextMenuId, IntPtr.Zero, out contextPointer);
+            session.Trace($"GetUIObjectOf finished; hr=0x{menuResult:X8}; context=0x{contextPointer.ToInt64():X}");
+            Marshal.ThrowExceptionForHR(menuResult);
+            DiagnosticObservers.RecordModules($"context menu {requestId} GetUIObjectOf");
             session.ownedFolder = parent;
             parent = null;
             session.Initialize(contextPointer);
@@ -69,21 +82,28 @@ internal sealed class ShellMenuSession : IDisposable
         }
     }
 
-    internal static ShellMenuSession ForBackground(IntPtr owner, string directoryPath, Point point)
+    internal static ShellMenuSession ForBackground(IntPtr owner, string directoryPath, Point point, long requestId = 0)
     {
-        var session = new ShellMenuSession(owner, point);
+        var session = new ShellMenuSession(owner, point, requestId);
         NativeShell.IShellFolder? folder = null;
         IntPtr pidl = IntPtr.Zero;
         IntPtr contextPointer = IntPtr.Zero;
         try
         {
-            Marshal.ThrowExceptionForHR(NativeShell.SHParseDisplayName(directoryPath,
-                IntPtr.Zero, out pidl, 0, out _));
+            session.Trace($"SHParseDisplayName starting; path={directoryPath}");
+            int parseResult = NativeShell.SHParseDisplayName(directoryPath, IntPtr.Zero, out pidl, 0, out _);
+            session.Trace($"SHParseDisplayName finished; hr=0x{parseResult:X8}; pidl=0x{pidl.ToInt64():X}");
+            Marshal.ThrowExceptionForHR(parseResult);
             session.ownedPidls.Add(pidl);
-            Marshal.ThrowExceptionForHR(NativeShell.SHBindToObject(IntPtr.Zero, pidl,
-                IntPtr.Zero, NativeShell.ShellFolderId, out folder));
-            Marshal.ThrowExceptionForHR(folder.CreateViewObject(owner,
-                NativeShell.ContextMenuId, out contextPointer));
+            session.Trace("SHBindToObject starting");
+            int bindResult = NativeShell.SHBindToObject(IntPtr.Zero, pidl, IntPtr.Zero, NativeShell.ShellFolderId, out folder);
+            session.Trace($"SHBindToObject finished; hr=0x{bindResult:X8}");
+            Marshal.ThrowExceptionForHR(bindResult);
+            session.Trace("CreateViewObject starting");
+            int menuResult = folder.CreateViewObject(owner, NativeShell.ContextMenuId, out contextPointer);
+            session.Trace($"CreateViewObject finished; hr=0x{menuResult:X8}; context=0x{contextPointer.ToInt64():X}");
+            Marshal.ThrowExceptionForHR(menuResult);
+            DiagnosticObservers.RecordModules($"context menu {requestId} CreateViewObject");
             session.ownedFolder = folder;
             folder = null;
             session.Initialize(contextPointer);
@@ -110,12 +130,17 @@ internal sealed class ShellMenuSession : IDisposable
     private void Initialize(IntPtr contextPointer)
     {
         if (contextPointer == IntPtr.Zero) throw new InvalidOperationException("Windows 메뉴를 만들 수 없습니다.");
+        Trace("Marshal.GetObjectForIUnknown starting");
         contextMenu = (NativeShell.IContextMenu)Marshal.GetObjectForIUnknown(contextPointer);
+        Trace("Marshal.GetObjectForIUnknown finished; CreatePopupMenu starting");
         nativeMenu = NativeShell.CreatePopupMenu();
         if (nativeMenu == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         uint flags = (Control.ModifierKeys & Keys.Shift) != 0 ? NativeShell.ExtendedVerbs : 0;
-        Marshal.ThrowExceptionForHR(contextMenu.QueryContextMenu(nativeMenu, 0,
-            NativeShell.FirstCommand, NativeShell.LastCommand, flags));
+        Trace($"QueryContextMenu starting; menu=0x{nativeMenu.ToInt64():X}; flags=0x{flags:X}");
+        int result = contextMenu.QueryContextMenu(nativeMenu, 0, NativeShell.FirstCommand, NativeShell.LastCommand, flags);
+        Trace($"QueryContextMenu finished; hr=0x{result:X8}");
+        Marshal.ThrowExceptionForHR(result);
+        DiagnosticObservers.RecordModules($"context menu {requestId} QueryContextMenu");
     }
 
     internal IReadOnlyList<ShellMenuEntry> ReadEntries()
@@ -130,22 +155,31 @@ internal sealed class ShellMenuSession : IDisposable
         if (depth > 12) return Array.Empty<ShellMenuEntry>();
         var result = new List<ShellMenuEntry>();
         int count = NativeShell.GetMenuItemCount(menu);
+        Trace($"ReadMenu starting; depth={depth}; menu=0x{menu.ToInt64():X}; count={count}");
         for (uint index = 0; index < count; index++)
         {
+            Trace($"GetMenuItemInfo starting; depth={depth}; index={index}; menu=0x{menu.ToInt64():X}");
             var info = new NativeShell.MenuItemInfo
             {
                 Size = (uint)Marshal.SizeOf<NativeShell.MenuItemInfo>(),
                 Mask = NativeShell.MenuItemType | NativeShell.MenuItemState | NativeShell.MenuItemId |
                        NativeShell.MenuItemSubmenu | NativeShell.MenuItemString
             };
-            if (!NativeShell.GetMenuItemInfo(menu, index, true, ref info)) continue;
+            if (!NativeShell.GetMenuItemInfo(menu, index, true, ref info))
+            {
+                Trace($"GetMenuItemInfo failed; depth={depth}; index={index}; error={Marshal.GetLastWin32Error()}");
+                continue;
+            }
+            Trace($"GetMenuItemInfo finished; depth={depth}; index={index}; id={info.Id}; submenu=0x{info.Submenu.ToInt64():X}; textLength={info.TextLength}");
             if ((info.Type & NativeShell.Separator) != 0)
             {
                 result.Add(ShellMenuEntry.Separator);
                 continue;
             }
 
+            Trace($"ReadLabel starting; depth={depth}; index={index}");
             string label = ReadLabel(menu, index, info.TextLength);
+            Trace($"ReadLabel finished; depth={depth}; index={index}; label={label}");
             if (string.IsNullOrWhiteSpace(label)) continue; // owner-drawn items may have no text
             string plainLabel = MenuTranslations.RemoveMnemonics(label);
             if (string.IsNullOrWhiteSpace(plainLabel)) continue; // the label was only a mnemonic
@@ -162,7 +196,11 @@ internal sealed class ShellMenuSession : IDisposable
                 // Many extensions populate submenus only when the host announces
                 // WM_INITMENUPOPUP. The original native HMENU remains alive.
                 if (contextMenu is NativeShell.IContextMenu2 extended)
-                    _ = extended.HandleMenuMsg(NativeShell.InitMenuPopup, info.Submenu, (IntPtr)(int)index);
+                {
+                    Trace($"HandleMenuMsg starting; depth={depth}; index={index}; submenu=0x{info.Submenu.ToInt64():X}");
+                    int messageResult = extended.HandleMenuMsg(NativeShell.InitMenuPopup, info.Submenu, (IntPtr)(int)index);
+                    Trace($"HandleMenuMsg finished; depth={depth}; index={index}; hr=0x{messageResult:X8}");
+                }
                 children = ReadMenu(info.Submenu, key, depth + 1);
             }
 
@@ -170,6 +208,7 @@ internal sealed class ShellMenuSession : IDisposable
                 command, (info.State & NativeShell.Disabled) == 0,
                 (info.State & NativeShell.Checked) != 0, children));
         }
+        Trace($"ReadMenu finished; depth={depth}; count={result.Count}");
         return result;
     }
 
@@ -196,6 +235,7 @@ internal sealed class ShellMenuSession : IDisposable
 
     internal string? GetVerb(uint command)
     {
+        Trace($"GetCommandString starting; command={command}");
         const int maxCharacters = 1024;
         IntPtr buffer = Marshal.AllocHGlobal(maxCharacters * sizeof(char));
         try
@@ -203,7 +243,9 @@ internal sealed class ShellMenuSession : IDisposable
             Marshal.WriteInt16(buffer, 0);
             int result = contextMenu!.GetCommandString((UIntPtr)command, NativeShell.UnicodeVerb,
                 IntPtr.Zero, buffer, maxCharacters);
-            return result >= 0 ? Marshal.PtrToStringUni(buffer) : null;
+            string? verb = result >= 0 ? Marshal.PtrToStringUni(buffer) : null;
+            Trace($"GetCommandString finished; command={command}; hr=0x{result:X8}; verb={verb}");
+            return verb;
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -211,6 +253,7 @@ internal sealed class ShellMenuSession : IDisposable
     internal void Invoke(uint command)
     {
         if (contextMenu is null) return;
+        Trace($"Invoke starting; command={command}");
         // ShellExecuteEx resolves the actual file as the properties target.  A
         // context menu created outside Explorer can otherwise resolve properties
         // against the desktop instead of the selected filesystem object.
@@ -230,7 +273,9 @@ internal sealed class ShellMenuSession : IDisposable
             Show = 1,
             InvocationPoint = new NativeShell.Point { X = point.X, Y = point.Y }
         };
-        Marshal.ThrowExceptionForHR(contextMenu.InvokeCommand(ref info));
+        int result = contextMenu.InvokeCommand(ref info);
+        Trace($"InvokeCommand finished; command={command}; hr=0x{result:X8}");
+        Marshal.ThrowExceptionForHR(result);
     }
 
     /// <summary>Shows the native shell menu until it closes or is cancelled.</summary>
@@ -302,6 +347,7 @@ internal sealed class ShellMenuSession : IDisposable
 
     public void Dispose()
     {
+        Trace("Dispose starting");
         if (nativeMenu != IntPtr.Zero)
         {
             NativeShell.DestroyMenu(nativeMenu);
@@ -319,6 +365,7 @@ internal sealed class ShellMenuSession : IDisposable
         }
         foreach (IntPtr pidl in ownedPidls) Marshal.FreeCoTaskMem(pidl);
         ownedPidls.Clear();
+        Trace("Dispose finished");
     }
 }
 

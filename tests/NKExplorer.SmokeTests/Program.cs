@@ -28,6 +28,17 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (DiagnosticMonitor.IsInvocation(args)) return DiagnosticMonitor.Run(args);
+        if (args.Length == 2 && args[0] == "--nk-diagnostic-parent-probe")
+        {
+            DebugLog.InitializeMain(true, args[1]);
+            DiagnosticMonitor.Enable();
+            DebugLog.Event("probe", "Parent is exiting without managed cleanup.");
+            Environment.Exit(unchecked((int)0xC0000005));
+        }
+        if (args.Length >= 3 && args[0] == "--nk-shell-selection-probe")
+            return ShellDiagnosticsTests.RunSelectionProbe(args[1], args[2..]);
+
         if (TransferWorker.IsWorkerInvocation(args))
         {
             DebugLog.InitializeWorker();
@@ -83,6 +94,8 @@ internal static class Program
                 ("Settings fallback across profile locations", TestSettingsFallback),
                 ("Preference model and recent history persistence", PreferencesTests.TestPreferencesAndHistory),
                 ("Debug logging and live worker switch", DebugLogTests.RunAsync),
+                ("Diagnostic process monitor and Windows events", DiagnosticMonitorTests.RunAsync),
+                ("Real shell menu diagnostic trace", ShellDiagnosticsTests.RunAsync),
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Windows long-path registry preference", LongPathRegistryTests.RunAsync),
@@ -1922,6 +1935,7 @@ internal static class Program
                         await AdministratorLaunchTests.RunSettingsGeneralTest(sandbox);
                         await DebugLogTests.RunSettingsUiAsync(sandbox);
                         await DebugLogTests.RunPreviewCancellationUiAsync(sandbox);
+                        await ShellDiagnosticsTests.RunUiAsync(restoredWindow, sandbox);
                         FavoriteSettingsTests.Run(sandbox);
                         await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);

@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Avalonia.Controls;
 using NKExplorer.Configuration;
 using NKExplorer.Core;
@@ -86,8 +88,9 @@ internal static class DebugLogTests
 
             await extractionCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
             string log = string.Join("\n", Directory.GetFiles(directory, "*.log").Select(ReadShared));
-            Check(!log.Contains("expected preview reset cancellation"),
-                "A preview cancelled by navigation was logged as an error.");
+            Check(log.Contains("[cancellation] An obsolete preview request was cancelled.") &&
+                log.Contains("expected preview reset cancellation"),
+                "A preview cancelled by navigation was not identified as a cancellation.");
             Check(!preview.HasIcon, "A cancelled preview was applied after navigation.");
         }
         finally { DebugLog.Shutdown(); }
@@ -124,6 +127,8 @@ internal static class DebugLogTests
 
             Check(DebugLog.SetEnabled(true, out string? error), "Logging could not be enabled: " + error);
             DebugLog.Event("test", "parent-enabled-한글");
+            Trace.WriteLine("diagnostic trace listener marker");
+            using (var source = new DiagnosticTestEventSource()) source.Warning("diagnostic eventsource marker");
             try { ThrowMarker(); }
             catch (InvalidOperationException) { }
             using (var expected = new CancellationTokenSource())
@@ -131,7 +136,7 @@ internal static class DebugLogTests
             {
                 expected.Cancel();
                 unrelated.Cancel();
-                using (DebugLog.SuppressExpectedCancellation(expected.Token))
+                using (DebugLog.ClassifyExpectedCancellation(expected.Token))
                 {
                     try { await AwaitExpectedCancellationMarkerAsync(expected.Token); }
                     catch (OperationCanceledException) { }
@@ -149,7 +154,7 @@ internal static class DebugLogTests
                 catch (OperationCanceledException) { }
             }
             using (var uncanceled = new CancellationTokenSource())
-            using (DebugLog.SuppressExpectedCancellation(uncanceled.Token))
+            using (DebugLog.ClassifyExpectedCancellation(uncanceled.Token))
             {
                 try { throw new OperationCanceledException("uncanceled token marker", uncanceled.Token); }
                 catch (OperationCanceledException) { }
@@ -192,7 +197,7 @@ internal static class DebugLogTests
             await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
             Check(worker.ExitCode == 0, "The worker probe failed: " + await worker.StandardError.ReadToEndAsync());
 
-            string logs = string.Join("\n", Directory.GetFiles(directory, "*.log").Select(File.ReadAllText));
+            string logs = string.Join("\n", Directory.GetFiles(directory, "*.log").Select(ReadShared));
             Check(logs.Contains("parent-enabled-한글") && logs.Contains("worker-enabled-first") &&
                 logs.Contains("worker-enabled-again") && logs.Contains("worker=True"),
                 "Enabled events were not recorded by both processes in UTF-8.");
@@ -202,8 +207,12 @@ internal static class DebugLogTests
             Check(logs.Contains("deliberate caught diagnostic exception") && logs.Contains(nameof(ThrowMarker)) &&
                 logs.Contains("HRESULT=0x80131509") && logs.Contains("Current stack:"),
                 "A caught exception was missing its message, stack or HRESULT.");
-            Check(!logs.Contains(nameof(AwaitExpectedCancellationMarkerAsync)) && !logs.Contains("expected scoped cancellation"),
-                "A scoped preview cancellation was logged during async execution.");
+            Check(logs.Contains("[trace] diagnostic trace listener marker") &&
+                logs.Contains("[eventsource] source=NKExplorer-SmokeTest") && logs.Contains("diagnostic eventsource marker"),
+                "Trace or EventSource diagnostics were not captured.");
+            Check(logs.Contains("[cancellation] An obsolete preview request was cancelled.") &&
+                logs.Contains(nameof(AwaitExpectedCancellationMarkerAsync)) && logs.Contains("expected scoped cancellation"),
+                "A scoped preview cancellation was not recorded as a cancellation during async execution.");
             Check(logs.Contains("unrelated cancellation marker") && logs.Contains("unscoped cancellation marker") &&
                 logs.Contains("uncanceled token marker") && logs.Contains("explicit cancellation marker"),
                 "The cancellation filter suppressed an unrelated or explicitly logged exception.");
@@ -301,10 +310,29 @@ internal static class DebugLogTests
         Check(content.Contains("JsonException") && content.Contains("Could not read the transfer request") &&
             content.Contains("HRESULT=0x") && content.Contains("TransferWorker.cs:line"),
             "The published worker log omitted its exception, error code or source line.");
+        Match match = Regex.Match(content, @"Started pid=(\d+); ready=True");
+        Check(match.Success, "The published worker did not start its independent diagnostic monitor.");
+        int monitorPid = int.Parse(match.Groups[1].Value);
+        try
+        {
+            using Process monitor = Process.GetProcessById(monitorPid);
+            await monitor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        catch (ArgumentException) { }
+        string monitorLogs = string.Join("\n", Directory.GetFiles(directory, $"nkexplorer-*-{monitorPid}-*.log").Select(ReadShared));
+        Check(monitorLogs.Contains($"[process-exit] pid={pid};") && monitorLogs.Contains($"exitCode=0x{unchecked((uint)process.ExitCode):X8}"),
+            "The published monitor did not report the transfer worker exit.");
     }
 
     private static void ThrowMarker() => throw new InvalidOperationException("deliberate caught diagnostic exception");
 
     private static async Task AwaitExpectedCancellationMarkerAsync(CancellationToken token) =>
         await Task.Delay(Timeout.InfiniteTimeSpan, token);
+
+    [EventSource(Name = "NKExplorer-SmokeTest")]
+    private sealed class DiagnosticTestEventSource : EventSource
+    {
+        [Event(1, Level = EventLevel.Warning)]
+        internal void Warning(string message) => WriteEvent(1, message);
+    }
 }
