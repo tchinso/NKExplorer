@@ -99,7 +99,7 @@ internal static class MenuTranslations
     {
         if (verb is not null && Verbs.TryGetValue(verb, out string? translated)) return translated;
         if (Labels.TryGetValue(plainLabel.TrimEnd('.', '…', ' '), out translated))
-            return plainLabel.EndsWith("...", StringComparison.Ordinal) || plainLabel.EndsWith('…')
+            return plainLabel.EndsWith("...", StringComparison.Ordinal) || plainLabel.EndsWith("…", StringComparison.Ordinal)
                 ? translated + "…" : translated;
         return plainLabel;
     }
@@ -107,7 +107,7 @@ internal static class MenuTranslations
     internal static string RemoveMnemonics(string label)
     {
         int tab = label.IndexOf('\t');
-        if (tab >= 0) label = label[..tab];
+        if (tab >= 0) label = label.Substring(0, tab);
         var text = new StringBuilder(label.Length);
         for (int index = 0; index < label.Length; index++)
         {

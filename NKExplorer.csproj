@@ -15,7 +15,7 @@
     <Description>빠르고 유니코드를 지원하는 Windows 파일 관리자</Description>
     <Version>1.1.0</Version>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
-    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;benchmarks/**;.tools/**;artifacts/**;dist/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**;benchmarks/**;ShellHost/**;.tools/**;artifacts/**;dist/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -31,6 +31,9 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="THIRD-PARTY-NOTICES.md" LogicalName="NKExplorer.THIRD-PARTY-NOTICES.md" />
+    <EmbeddedResource Include="ShellHost\bin\$(Configuration)\net48\NKExplorer.ShellHost.exe" LogicalName="NKExplorer.ShellHost.exe" />
+    <ProjectReference Include="ShellHost\NKExplorer.ShellHost.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishReadyToRun;PublishTrimmed" />
   </ItemGroup>
 
   <ItemGroup>

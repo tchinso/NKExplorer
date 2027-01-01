@@ -20,6 +20,8 @@ internal sealed class ShellMenuWorker
     private readonly Action<Exception> failed;
     private readonly Action<string> appCommand;
     private readonly Func<ProcessStartInfo> startInfoFactory;
+    private readonly Func<FrameworkShellExecutable> frameworkFactory;
+    private readonly bool preferFrameworkHost;
     private Process? process;
     private bool stopped;
     private bool isReady;
@@ -28,30 +30,22 @@ internal sealed class ShellMenuWorker
 
     internal ShellMenuWorker(SynchronizationContext ui, ShellMenuRequest request,
         Action<IReadOnlyList<ShellMenuEntry>, bool> ready, Action<Exception> failed, Action<string> appCommand,
-        Func<ProcessStartInfo>? startInfoFactory = null)
+        Func<ProcessStartInfo>? startInfoFactory = null, Func<FrameworkShellExecutable>? frameworkFactory = null)
     {
         this.ui = ui;
         this.request = request;
         this.ready = ready;
         this.failed = failed;
         this.appCommand = appCommand;
+        preferFrameworkHost = startInfoFactory is null;
         this.startInfoFactory = startInfoFactory ?? CreateStartInfo;
+        this.frameworkFactory = frameworkFactory ?? FrameworkShellExecutable.Create;
     }
 
     internal static ProcessStartInfo CreateStartInfo()
     {
         string executable = Environment.ProcessPath ?? throw new InvalidOperationException("실행 파일 경로를 확인할 수 없습니다.");
-        var start = new ProcessStartInfo(executable)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardInputEncoding = new UTF8Encoding(false),
-            StandardOutputEncoding = new UTF8Encoding(false),
-            StandardErrorEncoding = new UTF8Encoding(false)
-        };
+        var start = CreateProcessStartInfo(executable);
         if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
         {
             string? assembly = Assembly.GetEntryAssembly()?.Location;
@@ -63,19 +57,57 @@ internal sealed class ShellMenuWorker
         return start;
     }
 
-    internal void Start() => _ = Task.Run(RunAsync);
+    private static ProcessStartInfo CreateProcessStartInfo(string executable)
+    {
+        return new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false)
+        };
+    }
+
+    private static ProcessStartInfo CreateFrameworkStartInfo(string executable)
+    {
+        ProcessStartInfo start = CreateProcessStartInfo(executable);
+        start.ArgumentList.Add(ShellMenuHost.Argument);
+        DebugLog.ConfigureWorker(start);
+        return start;
+    }
+
+    internal Task Completion { get; private set; } = Task.CompletedTask;
+    internal void Start() => Completion = Task.Run(RunAsync);
 
     private async Task RunAsync()
     {
         try
         {
-            try { await RunChildAsync(request); }
+            if (preferFrameworkHost)
+            {
+                try
+                {
+                    await using var helper = frameworkFactory();
+                    await RunChildAsync(request, () => CreateFrameworkStartInfo(helper.Path));
+                    return;
+                }
+                catch (Exception error) when (CanRetry() && error is (ShellMenuProcessException or IOException or
+                    UnauthorizedAccessException or System.Security.SecurityException or Win32Exception or TimeoutException or NotSupportedException))
+                {
+                    DebugLog.Exception("context-menu", $"id={request.RequestId}; Framework shell host failed; trying the built-in host.", error);
+                }
+            }
+            try { await RunChildAsync(request, startInfoFactory); }
             catch (ShellMenuProcessException error) when (!request.DefaultOnly && CanRetry())
             {
                 // CMF_DEFAULTONLY asks extensions that do not change the default
                 // action to stay out. A second process still contains any failure.
                 DebugLog.Exception("context-menu", $"id={request.RequestId}; retrying with default shell commands.", error);
-                await RunChildAsync(request with { DefaultOnly = true });
+                await RunChildAsync(request with { DefaultOnly = true }, startInfoFactory);
             }
         }
         catch (Exception error)
@@ -101,12 +133,12 @@ internal sealed class ShellMenuWorker
         lock (stateLock) return !stopped && !isReady;
     }
 
-    private async Task RunChildAsync(ShellMenuRequest childRequest)
+    private async Task RunChildAsync(ShellMenuRequest childRequest, Func<ProcessStartInfo> factory)
     {
         Process? child = null;
         try
         {
-            child = Process.Start(startInfoFactory()) ?? throw new InvalidOperationException("Windows 메뉴 프로세스를 시작할 수 없습니다.");
+            child = Process.Start(factory()) ?? throw new InvalidOperationException("Windows 메뉴 프로세스를 시작할 수 없습니다.");
             child.ErrorDataReceived += (_, args) =>
             {
                 if (!string.IsNullOrWhiteSpace(args.Data)) DebugLog.Event("context-menu-worker-error", args.Data);
@@ -117,7 +149,7 @@ internal sealed class ShellMenuWorker
                 process = child;
                 if (stopped) return;
             }
-            DebugLog.Event("context-menu", $"id={request.RequestId}; shell worker started; pid={child.Id}.");
+            DebugLog.Event("context-menu", $"id={request.RequestId}; shell worker started; pid={child.Id}; executable={child.StartInfo.FileName}.");
             await SendAsync(new ShellMenuMessage("initialize", Request: childRequest));
             string? line = await child.StandardOutput.ReadLineAsync(lifetime.Token).AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(30), lifetime.Token);
@@ -162,6 +194,8 @@ internal sealed class ShellMenuWorker
             if (child is not null)
             {
                 Kill(child);
+                try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception error) when (error is InvalidOperationException or TimeoutException or Win32Exception) { }
                 child.Dispose();
             }
         }

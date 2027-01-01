@@ -39,7 +39,8 @@ internal static class ShellContextMenu
         long requestId = Interlocked.Increment(ref nextRequestId);
         DebugLog.Event("context-menu", $"id={requestId}; selection={string.Join(" | ", selection)}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
         return ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            new ShellMenuRequest(false, selection, ownerHandle.ToInt64(), location.X, location.Y, requestId), cancellationToken, requestId, appCommands,
+            new ShellMenuRequest(false, selection, ownerHandle.ToInt64(), location.X, location.Y, requestId,
+                ExtendedVerbs: IsShiftPressed()), cancellationToken, requestId, appCommands,
             favoriteOrder, favoriteLabels);
     }
 
@@ -53,7 +54,8 @@ internal static class ShellContextMenu
         long requestId = Interlocked.Increment(ref nextRequestId);
         DebugLog.Event("context-menu", $"id={requestId}; background={directoryPath}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            new ShellMenuRequest(true, [directoryPath], ownerHandle.ToInt64(), location.X, location.Y, requestId), cancellationToken, requestId,
+            new ShellMenuRequest(true, [directoryPath], ownerHandle.ToInt64(), location.X, location.Y, requestId,
+                ExtendedVerbs: IsShiftPressed()), cancellationToken, requestId,
             appCommands, favoriteOrder, favoriteLabels);
     }
 
@@ -77,6 +79,8 @@ internal static class ShellContextMenu
     }
 
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
+
+    private static bool IsShiftPressed() => (NativeShell.GetAsyncKeyState(0x10) & 0x8000) != 0;
 
     private static ContextMenu? ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
         Action saveFavorites, ShellMenuRequest request, CancellationToken cancellationToken,

@@ -2,7 +2,7 @@ namespace NKExplorer.Shell;
 
 // The request travels over inherited standard handles, never on the command line.
 internal sealed record ShellMenuRequest(bool Background, string[] Paths, long Owner, int X, int Y, long RequestId,
-    bool DefaultOnly = false);
+    bool DefaultOnly = false, bool ExtendedVerbs = false);
 
 internal sealed record ShellMenuMessage(
     string Type,

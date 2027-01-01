@@ -22,22 +22,42 @@ internal static class ShellDiagnosticsTests
         using (ZipArchive zip = ZipFile.Open(archive, ZipArchiveMode.Create))
         using (var writer = new StreamWriter(zip.CreateEntry("entry.txt").Open())) writer.Write("fixture");
 
+        string frameworkLogs = Path.Combine(directory, "framework-logs");
         async Task CheckRealMenuAsync(ShellMenuRequest request)
         {
             var result = new TaskCompletionSource<IReadOnlyList<ShellMenuEntry>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? helperDirectory = null;
             var worker = new ShellMenuWorker(new SynchronizationContext(), request,
-                (entries, _) => result.TrySetResult(entries), error => result.TrySetException(error), _ => { });
+                (entries, _) => result.TrySetResult(entries), error => result.TrySetException(error), _ => { },
+                frameworkFactory: () =>
+                {
+                    FrameworkShellExecutable helper = FrameworkShellExecutable.Create();
+                    helperDirectory = Path.GetDirectoryName(helper.Path);
+                    return helper;
+                });
             try
             {
                 worker.Start();
                 IReadOnlyList<ShellMenuEntry> entries = await result.Task.WaitAsync(TimeSpan.FromSeconds(40));
                 Check(entries.Count > 0, "The isolated shell menu did not contain any commands.");
             }
-            finally { worker.Stop(); }
+            finally { worker.Stop(); await worker.Completion.WaitAsync(TimeSpan.FromSeconds(20)); }
+            Check(helperDirectory is not null && !Directory.Exists(helperDirectory), "The temporary Framework shell host was not cleaned up.");
         }
 
-        await CheckRealMenuAsync(new ShellMenuRequest(false, [archive], 0, 50, 50, 91));
-        await CheckRealMenuAsync(new ShellMenuRequest(true, [directory], 0, 50, 50, 92));
+        DebugLog.InitializeMain(true, frameworkLogs);
+        try
+        {
+            await CheckRealMenuAsync(new ShellMenuRequest(false, [archive], 0, 50, 50, 91, ExtendedVerbs: true));
+            await CheckRealMenuAsync(new ShellMenuRequest(true, [directory], 0, 50, 50, 92));
+            string[] hostLogs = Directory.GetFiles(frameworkLogs, "*-framework.log");
+            string content = string.Join("\n", hostLogs.Select(DiagnosticMonitorTests.ReadShared));
+            Check(hostLogs.Length >= 2 && content.Contains("runtime=.NET Framework") &&
+                content.Contains("QueryContextMenu starting") && content.Contains("flags=0x100") &&
+                content.Contains("QueryContextMenu finished"),
+                "Real menus did not run in the Framework host with the requested Shift state.");
+        }
+        finally { DebugLog.Shutdown(); }
 
         ProcessStartInfo ProbeStartInfo(string argument)
         {

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="NKExplorer.FrameworkShellFixture" version="1.0.0.0" />
+  <clrClass clsid="{F826F09C-A6AD-49D5-BDC9-7A7F5EDE3B37}" name="NKExplorer.FrameworkShellFixture.FrameworkContextMenu" threadingModel="Both" runtimeVersion="v4.0.30319" />
+  <file name="NKExplorer.FrameworkShellFixture.dll" />
+</assembly>

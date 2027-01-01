@@ -119,6 +119,7 @@ internal static class Program
                 ("Diagnostic process monitor and Windows events", DiagnosticMonitorTests.RunAsync),
                 ("Real shell menu diagnostic trace", ShellDiagnosticsTests.RunAsync),
                 ("Isolated shell menus and native crash recovery", ShellDiagnosticsTests.RunIsolationAsync),
+                ("Framework COM shell extension compatibility", FrameworkShellIntegrationTests.RunAsync),
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Windows long-path registry preference", LongPathRegistryTests.RunAsync),

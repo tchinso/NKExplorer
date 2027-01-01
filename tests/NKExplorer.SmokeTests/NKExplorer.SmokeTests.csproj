@@ -9,8 +9,18 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\NKExplorer.csproj" />
+    <ProjectReference Include="..\FrameworkShellExtension\FrameworkShellExtension.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishReadyToRun;PublishTrimmed" />
+    <ProjectReference Include="..\FrameworkShellComProbe\FrameworkShellComProbe.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishReadyToRun;PublishTrimmed" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="..\FrameworkShellExtension\bin\$(Configuration)\net40\NKExplorer.FrameworkShellFixture.dll" Link="NKExplorer.FrameworkShellFixture.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\FrameworkShellComProbe\bin\$(Configuration)\net48\NKExplorer.FrameworkShellComProbe.exe" Link="NKExplorer.FrameworkShellComProbe.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="Fixtures\Archives\**\*.*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

@@ -13,3 +13,4 @@ dist/
 # Local MSBuild temp folder used by the build script
 .tools/buildtemp/
 /Logs
+/Reports

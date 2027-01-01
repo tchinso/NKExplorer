@@ -28,6 +28,9 @@ internal static class NativeShell
     internal const int WmNull = 0x0000;
     internal const int WmCancelMode = 0x001F;
 
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern short GetAsyncKeyState(int key);
+
     internal static readonly Guid ShellFolderId = new("000214E6-0000-0000-C000-000000000046");
     internal static readonly Guid ContextMenuId = new("000214E4-0000-0000-C000-000000000046");
 

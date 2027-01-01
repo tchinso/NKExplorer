@@ -38,8 +38,8 @@ internal static class ShellMenuHost
             var owner = new IntPtr(request.Owner);
             var point = new Point(request.X, request.Y);
             using ShellMenuSession session = request.Background
-                ? ShellMenuSession.ForBackground(owner, request.Paths[0], point, request.RequestId, request.DefaultOnly)
-                : ShellMenuSession.ForSelection(owner, request.Paths, point, request.RequestId, request.DefaultOnly);
+                ? ShellMenuSession.ForBackground(owner, request.Paths[0], point, request.RequestId, request.DefaultOnly, request.ExtendedVerbs)
+                : ShellMenuSession.ForSelection(owner, request.Paths, point, request.RequestId, request.DefaultOnly, request.ExtendedVerbs);
             IReadOnlyList<ShellMenuEntry> entries = session.ReadEntries();
             Send(new ShellMenuMessage("ready", Entries: entries));
 
