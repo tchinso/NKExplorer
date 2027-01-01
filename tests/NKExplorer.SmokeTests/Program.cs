@@ -1921,6 +1921,7 @@ internal static class Program
                         await RecycleViewTests.RunAsync(sandbox);
                         await AdministratorLaunchTests.RunSettingsGeneralTest(sandbox);
                         await DebugLogTests.RunSettingsUiAsync(sandbox);
+                        await DebugLogTests.RunPreviewCancellationUiAsync(sandbox);
                         FavoriteSettingsTests.Run(sandbox);
                         await ListingPerformanceTests.RunUiTests(sandbox);
                         await PathAndClickTests.RunViewIntegrationTests(sandbox);

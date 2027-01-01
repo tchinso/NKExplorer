@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using NKExplorer.Core;
+using NKExplorer.Diagnostics;
 using NKExplorer.Media;
 
 namespace NKExplorer.UI;
@@ -183,6 +184,8 @@ internal sealed class PreviewImageCache : IDisposable
 
     private async Task LoadImageAsync(EntryPreview preview, FileEntry entry, string key, int requestGeneration, CancellationToken token)
     {
+        // Navigation cancels obsolete previews; this is not an image extraction error.
+        using var expectedCancellation = DebugLog.SuppressExpectedCancellation(token);
         ThumbnailPixels? pixels = null;
         try
         {

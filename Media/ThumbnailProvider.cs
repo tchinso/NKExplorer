@@ -96,15 +96,12 @@ public sealed class ThumbnailProvider
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Cancellation stops waiting immediately, but a shell extension
-            // may still be running. Dispose a late result with no UI owner.
-            if (typeof(IDisposable).IsAssignableFrom(typeof(T)))
+            // may still be running. Observe a late fault or dispose its result.
+            _ = work.ContinueWith(static task =>
             {
-                _ = work.ContinueWith(static task =>
-                {
-                    if (task.Status == TaskStatus.RanToCompletion) (task.Result as IDisposable)?.Dispose();
-                    else _ = task.Exception;
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            }
+                if (task.Status == TaskStatus.RanToCompletion) (task.Result as IDisposable)?.Dispose();
+                else _ = task.Exception;
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             throw;
         }
         finally

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using Avalonia.Controls;
 using NKExplorer.Configuration;
+using NKExplorer.Core;
 using NKExplorer.Diagnostics;
 using NKExplorer.FileOperations;
 using NKExplorer.UI;
@@ -56,6 +57,42 @@ internal static class DebugLogTests
         }
     }
 
+    internal static async Task RunPreviewCancellationUiAsync(string sandbox)
+    {
+        string directory = Path.Combine(sandbox, "debug-preview-logs");
+        DebugLog.InitializeMain(true, directory);
+        using var cache = new PreviewImageCache(1);
+        var extractionCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            cache.PixelExtractorOverride = async (_, _, _, token) =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+                    return null;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException("expected preview reset cancellation", token);
+                }
+                finally { extractionCanceled.TrySetResult(); }
+            };
+            var entry = new FileEntry("preview.png", Path.Combine(sandbox, "preview.png"), false, 1,
+                DateTimeOffset.UnixEpoch, FileAttributes.Normal);
+            var preview = new EntryPreview(entry, cache);
+            cache.RequestIcon(preview);
+            cache.Reset();
+
+            await extractionCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            string log = string.Join("\n", Directory.GetFiles(directory, "*.log").Select(ReadShared));
+            Check(!log.Contains("expected preview reset cancellation"),
+                "A preview cancelled by navigation was logged as an error.");
+            Check(!preview.HasIcon, "A cancelled preview was applied after navigation.");
+        }
+        finally { DebugLog.Shutdown(); }
+    }
+
     internal static async Task RunAsync(string sandbox)
     {
         string directory = Path.Combine(sandbox, "debug-logs");
@@ -89,6 +126,34 @@ internal static class DebugLogTests
             DebugLog.Event("test", "parent-enabled-한글");
             try { ThrowMarker(); }
             catch (InvalidOperationException) { }
+            using (var expected = new CancellationTokenSource())
+            using (var unrelated = new CancellationTokenSource())
+            {
+                expected.Cancel();
+                unrelated.Cancel();
+                using (DebugLog.SuppressExpectedCancellation(expected.Token))
+                {
+                    try { await AwaitExpectedCancellationMarkerAsync(expected.Token); }
+                    catch (OperationCanceledException) { }
+                    await Task.Run(() =>
+                    {
+                        try { throw new OperationCanceledException("expected scoped cancellation", expected.Token); }
+                        catch (OperationCanceledException) { }
+                    });
+                    try { throw new OperationCanceledException("unrelated cancellation marker", unrelated.Token); }
+                    catch (OperationCanceledException) { }
+                    DebugLog.Exception("test", "explicit cancellation marker",
+                        new OperationCanceledException(expected.Token));
+                }
+                try { throw new OperationCanceledException("unscoped cancellation marker", expected.Token); }
+                catch (OperationCanceledException) { }
+            }
+            using (var uncanceled = new CancellationTokenSource())
+            using (DebugLog.SuppressExpectedCancellation(uncanceled.Token))
+            {
+                try { throw new OperationCanceledException("uncanceled token marker", uncanceled.Token); }
+                catch (OperationCanceledException) { }
+            }
             Parallel.For(0, 12, index => DebugLog.Event("parallel", $"parallel-entry-{index:D2}"));
             await SendAsync(worker, "worker-enabled-first");
 
@@ -137,6 +202,11 @@ internal static class DebugLogTests
             Check(logs.Contains("deliberate caught diagnostic exception") && logs.Contains(nameof(ThrowMarker)) &&
                 logs.Contains("HRESULT=0x80131509") && logs.Contains("Current stack:"),
                 "A caught exception was missing its message, stack or HRESULT.");
+            Check(!logs.Contains(nameof(AwaitExpectedCancellationMarkerAsync)) && !logs.Contains("expected scoped cancellation"),
+                "A scoped preview cancellation was logged during async execution.");
+            Check(logs.Contains("unrelated cancellation marker") && logs.Contains("unscoped cancellation marker") &&
+                logs.Contains("uncanceled token marker") && logs.Contains("explicit cancellation marker"),
+                "The cancellation filter suppressed an unrelated or explicitly logged exception.");
             Check(logs.Contains("Could not read the transfer request") && logs.Contains("JsonException"),
                 "A real transfer worker failure was not recorded with its exception.");
             for (int index = 0; index < 12; index++)
@@ -234,4 +304,7 @@ internal static class DebugLogTests
     }
 
     private static void ThrowMarker() => throw new InvalidOperationException("deliberate caught diagnostic exception");
+
+    private static async Task AwaitExpectedCancellationMarkerAsync(CancellationToken token) =>
+        await Task.Delay(Timeout.InfiniteTimeSpan, token);
 }

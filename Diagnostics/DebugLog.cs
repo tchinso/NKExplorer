@@ -13,6 +13,7 @@ internal static class DebugLog
     private const long MaximumFileBytes = 5 * 1024 * 1024;
     private const int MaximumFiles = 20;
     private static readonly object Sync = new();
+    private static readonly AsyncLocal<CancellationToken?> ExpectedCancellation = new();
     private static string directory = DefaultDirectory;
     private static string? gateName;
     private static EventWaitHandle? gate;
@@ -157,8 +158,30 @@ internal static class DebugLog
             Write("unobserved-task", "A background task fault was not observed.", args.Exception, true);
     }
 
-    private static void OnFirstChance(object? sender, FirstChanceExceptionEventArgs args) =>
+    /// <summary>Excludes a known cancellation from first-chance logging in this async operation.</summary>
+    internal static CancellationScope SuppressExpectedCancellation(CancellationToken token) => new(token);
+
+    internal readonly struct CancellationScope : IDisposable
+    {
+        private readonly CancellationToken? previous;
+
+        internal CancellationScope(CancellationToken token)
+        {
+            previous = ExpectedCancellation.Value;
+            ExpectedCancellation.Value = token;
+        }
+
+        public void Dispose() => ExpectedCancellation.Value = previous;
+    }
+
+    private static void OnFirstChance(object? sender, FirstChanceExceptionEventArgs args)
+    {
+        if (args.Exception is OperationCanceledException canceled &&
+            ExpectedCancellation.Value is { } expected && expected.IsCancellationRequested &&
+            canceled.CancellationToken == expected) return;
+
         Write("exception", "Exception thrown (may be handled by the application).", args.Exception, true);
+    }
 
     private static void Write(string category, string message, Exception? exception, bool includeCurrentStack)
     {
