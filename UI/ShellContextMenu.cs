@@ -39,7 +39,7 @@ internal static class ShellContextMenu
         long requestId = Interlocked.Increment(ref nextRequestId);
         DebugLog.Event("context-menu", $"id={requestId}; selection={string.Join(" | ", selection)}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
         return ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForSelection(ownerHandle, selection, location, requestId), cancellationToken, requestId, appCommands,
+            new ShellMenuRequest(false, selection, ownerHandle.ToInt64(), location.X, location.Y, requestId), cancellationToken, requestId, appCommands,
             favoriteOrder, favoriteLabels);
     }
 
@@ -53,7 +53,7 @@ internal static class ShellContextMenu
         long requestId = Interlocked.Increment(ref nextRequestId);
         DebugLog.Event("context-menu", $"id={requestId}; background={directoryPath}; owner=0x{ownerHandle.ToInt64():X}; screen={screenLocation}.");
         ShowCore(owner, screenLocation, favoriteCommandIds, saveFavorites,
-            () => ShellMenuSession.ForBackground(ownerHandle, directoryPath, location, requestId), cancellationToken, requestId,
+            new ShellMenuRequest(true, [directoryPath], ownerHandle.ToInt64(), location.X, location.Y, requestId), cancellationToken, requestId,
             appCommands, favoriteOrder, favoriteLabels);
     }
 
@@ -79,14 +79,14 @@ internal static class ShellContextMenu
     internal static DrawingPoint ToDrawingPoint(PixelPoint point) => new(point.X, point.Y);
 
     private static ContextMenu? ShowCore(Window owner, PixelPoint location, ISet<string> favorites,
-        Action saveFavorites, Func<ShellMenuSession> createSession, CancellationToken cancellationToken,
+        Action saveFavorites, ShellMenuRequest request, CancellationToken cancellationToken,
         long requestId,
         IReadOnlyList<ShellContextAppCommand>? appCommands = null,
         IList<string>? favoriteOrder = null, IDictionary<string, string>? favoriteLabels = null)
     {
         try
         {
-            var presenter = new MenuPresenter(owner, createSession, favorites, saveFavorites, cancellationToken,
+            var presenter = new MenuPresenter(owner, request, favorites, saveFavorites, cancellationToken,
                 requestId, appCommands, favoriteOrder, favoriteLabels);
             return presenter.Show(location);
         }
@@ -109,6 +109,7 @@ internal static class ShellContextMenu
         private readonly ShellMenuWorker worker;
         private readonly ShellMenuBuilder builder;
         private readonly IReadOnlyList<ShellContextAppCommand>? appCommands;
+        private readonly string[] appVerbs;
         private readonly IList<string>? favoriteOrder;
         private readonly ContextMenu root = new()
         {
@@ -120,7 +121,7 @@ internal static class ShellContextMenu
         private bool disposed;
         private bool commandRequested;
 
-        internal MenuPresenter(Window owner, Func<ShellMenuSession> createSession,
+        internal MenuPresenter(Window owner, ShellMenuRequest request,
             ISet<string> favorites, Action saveFavorites, CancellationToken cancellationToken,
             long requestId,
             IReadOnlyList<ShellContextAppCommand>? appCommands = null,
@@ -131,17 +132,19 @@ internal static class ShellContextMenu
             this.cancellationToken = cancellationToken;
             this.requestId = requestId;
             this.appCommands = appCommands;
+            appVerbs = appCommands?.Where(command => command.ShellVerb is not null)
+                .Select(command => command.ShellVerb!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
             this.favoriteOrder = favoriteOrder;
             synchronizationContext = SynchronizationContext.Current ?? new DispatcherSynchronizationContext();
-            worker = new ShellMenuWorker(synchronizationContext, createSession, PopulateMenu, ShowError, requestId);
+            worker = new ShellMenuWorker(synchronizationContext, request, PopulateMenu, ShowError, InvokeAppCommand);
             builder = new ShellMenuBuilder(favorites, saveFavorites,
-                command => Invoke(session => InvokeShellCommand(session, command)),
+                InvokeShellCommand,
                 () =>
                 {
                     DrawingPoint position = CursorScreenPosition();
                     bool? pasteAvailable = appCommands?.FirstOrDefault(command => command.ShellVerb == "paste")?.IsEnabled;
-                    Invoke(session => session.ShowOriginal(position, cancellationToken, pasteAvailable,
-                        command => InvokeAppCommand(session, command)));
+                    commandRequested = true;
+                    worker.ShowOriginal(position, pasteAvailable, appVerbs, cancellationToken);
                 },
                 exception => Dialogs.Warn(owner, "NKExplorer", $"즐겨찾기를 저장할 수 없습니다.\n{exception.Message}"),
                 favoriteOrder, favoriteLabels,
@@ -174,34 +177,28 @@ internal static class ShellContextMenu
             menu.PlacementRect = new Rect(local.X, local.Y, 1, 1);
         }
 
-        private void PopulateMenu(IReadOnlyList<ShellMenuEntry> entries)
+        private void PopulateMenu(IReadOnlyList<ShellMenuEntry> entries, bool limited)
         {
             if (closed) return;
             DebugLog.Event("context-menu", $"id={requestId}; populating {entries.Count} shell entries.");
             FillLoaded(root.Items, appCommands, builder.Build(entries), favoriteOrder);
+            if (limited)
+                root.Items.Add(new MenuItem { Header = "일부 Windows 메뉴를 불러오지 못했습니다.", IsEnabled = false });
             DebugLog.Event("context-menu", $"id={requestId}; menu populated.");
         }
 
-        private void Invoke(Action<ShellMenuSession> action)
+        private void InvokeShellCommand(uint command)
         {
             DebugLog.Event("context-menu", $"id={requestId}; invoking command.");
             commandRequested = true;
-            worker.Invoke(action);
+            worker.Invoke(command, appVerbs);
         }
 
-        private void InvokeShellCommand(ShellMenuSession session, uint command)
+        private void InvokeAppCommand(string verb)
         {
-            if (!InvokeAppCommand(session, command)) session.Invoke(command);
-        }
-
-        private bool InvokeAppCommand(ShellMenuSession session, uint command)
-        {
-            string? verb = command == ShellMenuSession.AppPasteCommand ? "paste" : session.GetVerb(command);
             ShellContextAppCommand? app = appCommands?.FirstOrDefault(item =>
                 item.ShellVerb is not null && string.Equals(item.ShellVerb, verb, StringComparison.OrdinalIgnoreCase));
-            if (app is null) return false;
-            if (app.IsEnabled) synchronizationContext.Post(_ => app.Invoke(), null);
-            return true;
+            if (app?.IsEnabled == true) app.Invoke();
         }
 
         private void ShowError(Exception exception)

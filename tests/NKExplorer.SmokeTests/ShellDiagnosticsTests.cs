@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -13,6 +14,87 @@ namespace NKExplorer.SmokeTests;
 
 internal static class ShellDiagnosticsTests
 {
+    internal static async Task RunIsolationAsync(string sandbox)
+    {
+        string directory = Path.Combine(sandbox, "isolated-shell-menu");
+        Directory.CreateDirectory(directory);
+        string archive = Path.Combine(directory, "한글 archive.zip");
+        using (ZipArchive zip = ZipFile.Open(archive, ZipArchiveMode.Create))
+        using (var writer = new StreamWriter(zip.CreateEntry("entry.txt").Open())) writer.Write("fixture");
+
+        async Task CheckRealMenuAsync(ShellMenuRequest request)
+        {
+            var result = new TaskCompletionSource<IReadOnlyList<ShellMenuEntry>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var worker = new ShellMenuWorker(new SynchronizationContext(), request,
+                (entries, _) => result.TrySetResult(entries), error => result.TrySetException(error), _ => { });
+            try
+            {
+                worker.Start();
+                IReadOnlyList<ShellMenuEntry> entries = await result.Task.WaitAsync(TimeSpan.FromSeconds(40));
+                Check(entries.Count > 0, "The isolated shell menu did not contain any commands.");
+            }
+            finally { worker.Stop(); }
+        }
+
+        await CheckRealMenuAsync(new ShellMenuRequest(false, [archive], 0, 50, 50, 91));
+        await CheckRealMenuAsync(new ShellMenuRequest(true, [directory], 0, 50, 50, 92));
+
+        ProcessStartInfo ProbeStartInfo(string argument)
+        {
+            ProcessStartInfo start = ShellMenuWorker.CreateStartInfo();
+            start.ArgumentList[start.ArgumentList.Count - 1] = argument;
+            return start;
+        }
+
+        int attempts = 0;
+        var fallback = new TaskCompletionSource<(IReadOnlyList<ShellMenuEntry> Entries, bool Limited)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallbackWorker = new ShellMenuWorker(new SynchronizationContext(),
+            new ShellMenuRequest(false, [archive], 0, 50, 50, 94),
+            (entries, limited) => fallback.TrySetResult((entries, limited)),
+            error => fallback.TrySetException(error), _ => { }, () =>
+                Interlocked.Increment(ref attempts) == 1 ? ProbeStartInfo("--nk-shell-crash-probe") : ShellMenuWorker.CreateStartInfo());
+        try
+        {
+            fallbackWorker.Start();
+            var result = await fallback.Task.WaitAsync(TimeSpan.FromSeconds(40));
+            Check(attempts == 2 && result.Limited && result.Entries.Count > 0,
+                "The native crash did not trigger a usable default-only shell menu.");
+        }
+        finally { fallbackWorker.Stop(); }
+
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invoked = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandWorker = new ShellMenuWorker(new SynchronizationContext(),
+            new ShellMenuRequest(false, [archive], 0, 50, 50, 95),
+            (_, _) => ready.TrySetResult(), error => invoked.TrySetException(error), verb => invoked.TrySetResult(verb),
+            () => ProbeStartInfo("--nk-shell-command-probe"));
+        try
+        {
+            commandWorker.Start();
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(40));
+            commandWorker.Invoke(1, ["copy"]);
+            commandWorker.Stop();
+            Check(await invoked.Task.WaitAsync(TimeSpan.FromSeconds(40)) == "copy",
+                "An app-owned command was lost when the popup closed.");
+        }
+        finally { commandWorker.Stop(); }
+
+        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var crashWorker = new ShellMenuWorker(new SynchronizationContext(),
+            new ShellMenuRequest(false, [archive], 0, 50, 50, 93),
+            (_, _) => failure.TrySetException(new InvalidOperationException("The crashing worker unexpectedly succeeded.")),
+            error => failure.TrySetResult(error), _ => { }, () => ProbeStartInfo("--nk-shell-crash-probe"));
+        try
+        {
+            crashWorker.Start();
+            Exception error = await failure.Task.WaitAsync(TimeSpan.FromSeconds(40));
+            Check(error.Message.Contains("0xC0000409", StringComparison.OrdinalIgnoreCase),
+                $"The isolated native crash was not reported with its exit code: {error.Message}");
+            Check(File.Exists(archive), "The application did not continue after the shell worker crashed.");
+        }
+        finally { crashWorker.Stop(); }
+    }
+
     internal static async Task RunUiAsync(Window owner, string sandbox)
     {
         string directory = Path.Combine(sandbox, "shell-menu-ui");
@@ -40,10 +122,9 @@ internal static class ShellDiagnosticsTests
 
             var reported = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
             var worker = new ShellMenuWorker(SynchronizationContext.Current ?? new DispatcherSynchronizationContext(),
-                () => ShellMenuSession.ForSelection(owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero,
-                    [file], new System.Drawing.Point(50, 50), 84),
-                _ => throw new InvalidOperationException("injected menu presentation failure"),
-                error => reported.TrySetResult(error), 84);
+                new ShellMenuRequest(false, [file], owner.TryGetPlatformHandle()?.Handle.ToInt64() ?? 0, 50, 50, 84),
+                (_, _) => throw new InvalidOperationException("injected menu presentation failure"),
+                error => reported.TrySetResult(error), _ => { });
             try
             {
                 worker.Start();

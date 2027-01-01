@@ -28,7 +28,7 @@ internal sealed class ShellMenuSession : IDisposable
 
     private void Trace(string message) => DebugLog.Event("context-menu-native", $"id={requestId}; {message}");
 
-    internal static ShellMenuSession ForSelection(IntPtr owner, string[] paths, Point point, long requestId = 0)
+    internal static ShellMenuSession ForSelection(IntPtr owner, string[] paths, Point point, long requestId = 0, bool defaultOnly = false)
     {
         if (paths.Length == 0)
             throw new ArgumentException("선택한 항목이 없습니다.", nameof(paths));
@@ -67,7 +67,7 @@ internal sealed class ShellMenuSession : IDisposable
             DiagnosticObservers.RecordModules($"context menu {requestId} GetUIObjectOf");
             session.ownedFolder = parent;
             parent = null;
-            session.Initialize(contextPointer);
+            session.Initialize(contextPointer, defaultOnly);
             return session;
         }
         catch
@@ -82,7 +82,7 @@ internal sealed class ShellMenuSession : IDisposable
         }
     }
 
-    internal static ShellMenuSession ForBackground(IntPtr owner, string directoryPath, Point point, long requestId = 0)
+    internal static ShellMenuSession ForBackground(IntPtr owner, string directoryPath, Point point, long requestId = 0, bool defaultOnly = false)
     {
         var session = new ShellMenuSession(owner, point, requestId);
         NativeShell.IShellFolder? folder = null;
@@ -106,7 +106,7 @@ internal sealed class ShellMenuSession : IDisposable
             DiagnosticObservers.RecordModules($"context menu {requestId} CreateViewObject");
             session.ownedFolder = folder;
             folder = null;
-            session.Initialize(contextPointer);
+            session.Initialize(contextPointer, defaultOnly);
             return session;
         }
         catch
@@ -127,7 +127,7 @@ internal sealed class ShellMenuSession : IDisposable
         return Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(normalized));
     }
 
-    private void Initialize(IntPtr contextPointer)
+    private void Initialize(IntPtr contextPointer, bool defaultOnly)
     {
         if (contextPointer == IntPtr.Zero) throw new InvalidOperationException("Windows 메뉴를 만들 수 없습니다.");
         Trace("Marshal.GetObjectForIUnknown starting");
@@ -136,6 +136,7 @@ internal sealed class ShellMenuSession : IDisposable
         nativeMenu = NativeShell.CreatePopupMenu();
         if (nativeMenu == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         uint flags = (Control.ModifierKeys & Keys.Shift) != 0 ? NativeShell.ExtendedVerbs : 0;
+        if (defaultOnly) flags |= NativeShell.DefaultOnly;
         Trace($"QueryContextMenu starting; menu=0x{nativeMenu.ToInt64():X}; flags=0x{flags:X}");
         int result = contextMenu.QueryContextMenu(nativeMenu, 0, NativeShell.FirstCommand, NativeShell.LastCommand, flags);
         Trace($"QueryContextMenu finished; hr=0x{result:X8}");

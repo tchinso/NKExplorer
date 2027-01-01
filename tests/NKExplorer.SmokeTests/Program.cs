@@ -29,6 +29,28 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         if (DiagnosticMonitor.IsInvocation(args)) return DiagnosticMonitor.Run(args);
+        if (ShellMenuHost.IsInvocation(args))
+        {
+            DebugLog.InitializeWorker("Shell menu worker");
+            try { return ShellMenuHost.Run(); }
+            finally { DebugLog.Shutdown(); }
+        }
+        if (args.Length == 1 && args[0] == "--nk-shell-crash-probe")
+        {
+            _ = Console.ReadLine();
+            Environment.Exit(unchecked((int)0xC0000409));
+        }
+        if (args.Length == 1 && args[0] == "--nk-shell-command-probe")
+        {
+            _ = Console.ReadLine();
+            Console.WriteLine(JsonSerializer.Serialize(new ShellMenuMessage("ready", Entries:
+                [new ShellMenuEntry("verb:copy", "복사", 1, true, false, [])])));
+            ShellMenuMessage? command = JsonSerializer.Deserialize<ShellMenuMessage>(Console.ReadLine() ?? "");
+            if (command?.Type != "invoke" || command.Command != 1 || command.AppVerbs?.Contains("copy") != true) return 2;
+            Console.WriteLine(JsonSerializer.Serialize(new ShellMenuMessage("app", Verb: "copy")));
+            Console.WriteLine(JsonSerializer.Serialize(new ShellMenuMessage("done")));
+            return 0;
+        }
         if (args.Length == 2 && args[0] == "--nk-diagnostic-parent-probe")
         {
             DebugLog.InitializeMain(true, args[1]);
@@ -96,6 +118,7 @@ internal static class Program
                 ("Debug logging and live worker switch", DebugLogTests.RunAsync),
                 ("Diagnostic process monitor and Windows events", DiagnosticMonitorTests.RunAsync),
                 ("Real shell menu diagnostic trace", ShellDiagnosticsTests.RunAsync),
+                ("Isolated shell menus and native crash recovery", ShellDiagnosticsTests.RunIsolationAsync),
                 ("Preview bitmap store byte budget", PreferencesTests.TestBitmapStoreBudget),
                 ("Long path policy and managed operations", PathAndClickTests.TestLongPathPolicyAndOperations),
                 ("Windows long-path registry preference", LongPathRegistryTests.RunAsync),

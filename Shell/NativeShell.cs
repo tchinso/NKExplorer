@@ -8,6 +8,7 @@ internal static class NativeShell
 {
     internal const uint FirstCommand = 1;
     internal const uint LastCommand = 0x7fff;
+    internal const uint DefaultOnly = 0x00000001;
     internal const uint ExtendedVerbs = 0x00000100;
     internal const uint UnicodeVerb = 0x00000004;
     internal const uint MenuItemState = 0x00000001;

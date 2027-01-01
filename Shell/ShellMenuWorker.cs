@@ -1,157 +1,265 @@
-using System.Windows.Forms;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
 using NKExplorer.Diagnostics;
 
 namespace NKExplorer.Shell;
 
-/// <summary>
-/// Shell extensions are third-party COM code and can take seconds to load.
-/// Keep their STA, message loop, menu and command execution off the UI thread.
-/// </summary>
+/// <summary>Runs untrusted shell extensions outside the main application process.</summary>
 internal sealed class ShellMenuWorker
 {
     private readonly object stateLock = new();
+    private readonly SemaphoreSlim writeLock = new(1, 1);
+    private readonly CancellationTokenSource lifetime = new();
     private readonly SynchronizationContext ui;
-    private readonly Func<ShellMenuSession> createSession;
-    private readonly Action<IReadOnlyList<ShellMenuEntry>> ready;
+    private readonly ShellMenuRequest request;
+    private readonly Action<IReadOnlyList<ShellMenuEntry>, bool> ready;
     private readonly Action<Exception> failed;
-    private readonly long requestId;
-    private SynchronizationContext? worker;
-    private ShellMenuSession? session;
+    private readonly Action<string> appCommand;
+    private readonly Func<ProcessStartInfo> startInfoFactory;
+    private Process? process;
     private bool stopped;
-    private int pendingCommands;
+    private bool isReady;
+    private bool commandPending;
+    private CancellationTokenRegistration originalCancellation;
 
-    internal ShellMenuWorker(SynchronizationContext ui, Func<ShellMenuSession> createSession,
-        Action<IReadOnlyList<ShellMenuEntry>> ready, Action<Exception> failed, long requestId = 0)
+    internal ShellMenuWorker(SynchronizationContext ui, ShellMenuRequest request,
+        Action<IReadOnlyList<ShellMenuEntry>, bool> ready, Action<Exception> failed, Action<string> appCommand,
+        Func<ProcessStartInfo>? startInfoFactory = null)
     {
         this.ui = ui;
-        this.createSession = createSession;
+        this.request = request;
         this.ready = ready;
         this.failed = failed;
-        this.requestId = requestId;
+        this.appCommand = appCommand;
+        this.startInfoFactory = startInfoFactory ?? CreateStartInfo;
     }
 
-    internal void Start()
+    internal static ProcessStartInfo CreateStartInfo()
     {
-        var thread = new Thread(Run)
+        string executable = Environment.ProcessPath ?? throw new InvalidOperationException("실행 파일 경로를 확인할 수 없습니다.");
+        var start = new ProcessStartInfo(executable)
         {
-            IsBackground = true,
-            Name = "NKExplorer shell menu"
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false)
         };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
+        if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            string? assembly = Assembly.GetEntryAssembly()?.Location;
+            if (string.IsNullOrWhiteSpace(assembly)) throw new InvalidOperationException("실행할 어셈블리를 확인할 수 없습니다.");
+            start.ArgumentList.Add(assembly);
+        }
+        start.ArgumentList.Add(ShellMenuHost.Argument);
+        DebugLog.ConfigureWorker(start);
+        return start;
     }
 
-    private void Run()
+    internal void Start() => _ = Task.Run(RunAsync);
+
+    private async Task RunAsync()
     {
-        DebugLog.Event("context-menu", $"id={requestId}; shell worker started; apartment={Thread.CurrentThread.GetApartmentState()}.");
-        WindowsFormsSynchronizationContext? context = null;
         try
         {
-            Application.OleRequired();
-            DebugLog.Event("context-menu", $"id={requestId}; OLE initialized.");
-            context = new WindowsFormsSynchronizationContext();
-            SynchronizationContext.SetSynchronizationContext(context);
-            lock (stateLock)
+            try { await RunChildAsync(request); }
+            catch (ShellMenuProcessException error) when (!request.DefaultOnly && CanRetry())
             {
-                if (stopped) return;
-                worker = context;
+                // CMF_DEFAULTONLY asks extensions that do not change the default
+                // action to stay out. A second process still contains any failure.
+                DebugLog.Exception("context-menu", $"id={request.RequestId}; retrying with default shell commands.", error);
+                await RunChildAsync(request with { DefaultOnly = true });
             }
-
-            DebugLog.Event("context-menu", $"id={requestId}; creating shell session.");
-            session = createSession();
-            DebugLog.Event("context-menu", $"id={requestId}; reading shell entries.");
-            IReadOnlyList<ShellMenuEntry> entries = session.ReadEntries();
-            DebugLog.Event("context-menu", $"id={requestId}; read {entries.Count} shell entries.");
-            lock (stateLock)
-            {
-                if (stopped) return;
-            }
-            ui.Post(_ =>
-            {
-                try { ready(entries); }
-                catch (Exception error) { ReportFailure(error); }
-            }, null);
-            Application.Run();
         }
-        catch (Exception exception)
+        catch (Exception error)
         {
             bool report;
-            lock (stateLock) report = !stopped;
-            if (report) ReportFailure(exception);
-            else DebugLog.Exception("context-menu", $"id={requestId}; shell worker failed after closing.", exception);
+            lock (stateLock) report = !stopped || commandPending;
+            if (report)
+            {
+                if (error is TimeoutException)
+                    error = new TimeoutException("Windows 셸 메뉴 응답 시간이 초과되었습니다.", error);
+                ReportFailure(error);
+            }
         }
         finally
         {
-            DebugLog.Event("context-menu", $"id={requestId}; releasing shell session.");
-            try { session?.Dispose(); }
-            catch (Exception error) { DebugLog.Exception("context-menu", $"id={requestId}; shell session cleanup failed.", error); }
-            session = null;
-            lock (stateLock) worker = null;
-            try { context?.Dispose(); }
-            catch (Exception error) { DebugLog.Exception("context-menu", $"id={requestId}; shell thread cleanup failed.", error); }
-            DebugLog.Event("context-menu", $"id={requestId}; shell worker stopped.");
+            originalCancellation.Dispose();
+            DebugLog.Event("context-menu", $"id={request.RequestId}; shell worker stopped.");
         }
     }
 
-    internal void Invoke(Action<ShellMenuSession> action)
+    private bool CanRetry()
+    {
+        lock (stateLock) return !stopped && !isReady;
+    }
+
+    private async Task RunChildAsync(ShellMenuRequest childRequest)
+    {
+        Process? child = null;
+        try
+        {
+            child = Process.Start(startInfoFactory()) ?? throw new InvalidOperationException("Windows 메뉴 프로세스를 시작할 수 없습니다.");
+            child.ErrorDataReceived += (_, args) =>
+            {
+                if (!string.IsNullOrWhiteSpace(args.Data)) DebugLog.Event("context-menu-worker-error", args.Data);
+            };
+            child.BeginErrorReadLine();
+            lock (stateLock)
+            {
+                process = child;
+                if (stopped) return;
+            }
+            DebugLog.Event("context-menu", $"id={request.RequestId}; shell worker started; pid={child.Id}.");
+            await SendAsync(new ShellMenuMessage("initialize", Request: childRequest));
+            string? line = await child.StandardOutput.ReadLineAsync(lifetime.Token).AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(30), lifetime.Token);
+            ShellMenuMessage first = await ParseResponseAsync(child, line);
+            if (first.Type == "error") throw new InvalidOperationException(first.Error ?? "Windows 메뉴를 불러올 수 없습니다.");
+            if (first.Type != "ready" || first.Entries is null) throw new InvalidDataException("Windows 메뉴 응답이 올바르지 않습니다.");
+            lock (stateLock)
+            {
+                if (stopped) return;
+                isReady = true;
+            }
+            ui.Post(_ =>
+            {
+                lock (stateLock) { if (stopped) return; }
+                try { ready(first.Entries, childRequest.DefaultOnly); }
+                catch (Exception error) { ReportFailure(error); Stop(); }
+            }, null);
+
+            while (true)
+            {
+                line = await child.StandardOutput.ReadLineAsync(lifetime.Token);
+                ShellMenuMessage message = await ParseResponseAsync(child, line);
+                if (message.Type == "app" && message.Verb is { } verb)
+                {
+                    ui.Post(_ =>
+                    {
+                        try { appCommand(verb); }
+                        catch (Exception error) { ReportFailure(error); }
+                    }, null);
+                    continue;
+                }
+                if (message.Type == "error") throw new InvalidOperationException(message.Error ?? "Windows 메뉴 명령에 실패했습니다.");
+                if (message.Type != "done") throw new InvalidDataException("Windows 메뉴 명령 응답이 올바르지 않습니다.");
+                lock (stateLock) commandPending = false;
+                break;
+            }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            lock (stateLock) { if (ReferenceEquals(process, child)) process = null; }
+            if (child is not null)
+            {
+                Kill(child);
+                child.Dispose();
+            }
+        }
+    }
+
+    private static async Task<ShellMenuMessage> ParseResponseAsync(Process child, string? line)
+    {
+        if (line is null)
+        {
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            throw new ShellMenuProcessException(unchecked((uint)child.ExitCode));
+        }
+        return JsonSerializer.Deserialize<ShellMenuMessage>(line) ?? throw new InvalidDataException("Windows 메뉴 응답이 비어 있습니다.");
+    }
+
+    internal void Invoke(uint command, string[] appVerbs) => Submit(new ShellMenuMessage("invoke", Command: command, AppVerbs: appVerbs));
+
+    internal void ShowOriginal(Point point, bool? pasteAvailable, string[] appVerbs, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return;
+        if (!Submit(new ShellMenuMessage("original", X: point.X, Y: point.Y,
+            PasteAvailable: pasteAvailable, AppVerbs: appVerbs))) return;
+        originalCancellation = cancellationToken.Register(() => _ = SendCommandAsync(new ShellMenuMessage("cancel")));
+    }
+
+    private bool Submit(ShellMenuMessage message)
     {
         lock (stateLock)
         {
-            if (stopped || worker is null) return;
-            pendingCommands++;
-            worker.Post(_ =>
-            {
-                try
-                {
-                    if (session is not null) action(session);
-                }
-                catch (Exception exception)
-                {
-                    ReportFailure(exception);
-                }
-                finally
-                {
-                    bool exit;
-                    lock (stateLock)
-                    {
-                        pendingCommands--;
-                        exit = stopped && pendingCommands == 0;
-                    }
-                    // Never interrupt an extension's nested modal loop by posting
-                    // ExitThread while an InvokeCommand/TrackPopupMenu is active.
-                    if (exit) Application.ExitThread();
-                }
-            }, null);
+            if (stopped || !isReady || commandPending) return false;
+            commandPending = true;
         }
+        _ = SendCommandAsync(message);
+        return true;
+    }
+
+    private async Task SendCommandAsync(ShellMenuMessage message)
+    {
+        try { await SendAsync(message); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException or OperationCanceledException)
+        {
+            DebugLog.Exception("context-menu", $"id={request.RequestId}; could not send shell command.", error);
+            Process? child;
+            lock (stateLock) child = process;
+            if (child is not null) Kill(child);
+        }
+    }
+
+    private async Task SendAsync(ShellMenuMessage message)
+    {
+        await writeLock.WaitAsync(lifetime.Token);
+        try
+        {
+            Process child;
+            lock (stateLock) child = process ?? throw new InvalidOperationException("Windows 메뉴 프로세스가 종료되었습니다.");
+            await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message).AsMemory(), lifetime.Token);
+            await child.StandardInput.FlushAsync(lifetime.Token);
+        }
+        finally { writeLock.Release(); }
     }
 
     private void ReportFailure(Exception error)
     {
-        DebugLog.Exception("context-menu", $"id={requestId}; shell operation failed.", error);
+        DebugLog.Exception("context-menu", $"id={request.RequestId}; shell operation failed.", error);
         try
         {
             ui.Post(_ =>
             {
                 try { failed(error); }
-                catch (Exception callbackError)
-                {
-                    DebugLog.Exception("context-menu", $"id={requestId}; failure reporting failed.", callbackError);
-                }
+                catch (Exception callbackError) { DebugLog.Exception("context-menu", "Could not report shell failure.", callbackError); }
             }, null);
         }
-        catch (Exception postError)
-        {
-            DebugLog.Exception("context-menu", $"id={requestId}; could not report shell failure to UI.", postError);
-        }
+        catch (Exception postError) { DebugLog.Exception("context-menu", "Could not post shell failure.", postError); }
     }
 
     internal void Stop()
     {
+        Process? child;
+        bool cancel;
         lock (stateLock)
         {
             if (stopped) return;
             stopped = true;
-            if (pendingCommands == 0) worker?.Post(_ => Application.ExitThread(), null);
+            cancel = !commandPending;
+            child = process;
         }
+        // A clicked command may show a dialog and must be allowed to finish.
+        if (!cancel) return;
+        lifetime.Cancel();
+        if (child is not null) Kill(child);
     }
+
+    private static void Kill(Process child)
+    {
+        try { if (!child.HasExited) child.Kill(); }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception or NotSupportedException) { }
+    }
+
+    private sealed class ShellMenuProcessException(uint code)
+        : InvalidOperationException($"Windows 셸 메뉴 프로세스가 종료되었습니다. (0x{code:X8})");
 }

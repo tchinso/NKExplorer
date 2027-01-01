@@ -19,6 +19,14 @@ internal static class Program
             return;
         }
 
+        if (ShellMenuHost.IsInvocation(args))
+        {
+            DebugLog.InitializeWorker("Shell menu worker");
+            try { Environment.ExitCode = ShellMenuHost.Run(); }
+            finally { DebugLog.Shutdown(); }
+            return;
+        }
+
         // The copy/move worker is an internal mode of this same executable.
         // It must run before settings, elevation or Avalonia are initialized.
         if (TransferWorker.IsWorkerInvocation(args))
